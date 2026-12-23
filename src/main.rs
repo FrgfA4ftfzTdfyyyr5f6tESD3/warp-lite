@@ -1,0 +1,283 @@
+use anyhow::{Context, anyhow, bail};
+use socket2::SockRef;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+use tokio::net::UdpSocket;
+
+mod bridge;
+mod cli;
+mod config;
+mod datagram;
+mod icmp;
+mod lab;
+mod masque_h2;
+mod masque_h3;
+mod packet;
+mod register;
+mod route;
+mod tls;
+mod tun_dev;
+mod wireguard;
+
+const CONFIG_PATH: &str = "config.json";
+//const MASQUE_SERVER_NAME: &str = "consumer-masque.cloudflareclient.com";
+const MASQUE_SERVER_NAME: &str = "speed.cloudflare.com";
+const MASQUE_AUTHORITY: &str = "cloudflareaccess.com";
+const DEFAULT_ENDPOINT_PORT: u16 = 443;
+
+/// Runs the `warp-lite` MASQUE client entry point.
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let Some(args) = cli::handle_cli(CONFIG_PATH).await? else {
+        return Ok(());
+    };
+
+    if let Some(conf_path) = args.wg_conf.as_deref() {
+        if args.h2 {
+            let cfg = config::Config::load_from_file(CONFIG_PATH)?;
+            let tls_material = tls::prepare_tls_material(&cfg)?;
+            let raw_endpoint = args
+                .endpoint
+                .as_deref()
+                .or(cfg.endpoint.as_deref())
+                .unwrap_or(if args.ipv6 {
+                    &cfg.endpoint_v6
+                } else {
+                    &cfg.endpoint_v4
+                });
+            let h2_remote_addr = parse_endpoint(raw_endpoint, DEFAULT_ENDPOINT_PORT)?;
+            let pq_enabled = !args.no_pq;
+            if args.h3 {
+                return lab::warp_h3_migrate::run_warp_h3_migrate_over_h2_chain(
+                    h2_remote_addr,
+                    MASQUE_SERVER_NAME,
+                    MASQUE_AUTHORITY,
+                    &cfg,
+                    &tls_material,
+                    &args,
+                    Path::new(conf_path),
+                    pq_enabled,
+                )
+                .await;
+            }
+            if args.wg_legacy {
+                bail!("--wg-legacy is only supported in single-tunnel mode (`warp-lite connect --wg --wg-legacy`), not in 3-tunnel roaming");
+            }
+            if args.wg {
+                return lab::warp_wg_roam::run_warp_wg_roam_over_h2_chain(
+                    h2_remote_addr,
+                    MASQUE_SERVER_NAME,
+                    MASQUE_AUTHORITY,
+                    &cfg,
+                    &tls_material,
+                    &args,
+                    Path::new(conf_path),
+                    pq_enabled,
+                )
+                .await;
+            }
+            if args.roam {
+                return lab::wg_roam::run_wg_roam_over_h2(
+                    h2_remote_addr,
+                    MASQUE_SERVER_NAME,
+                    MASQUE_AUTHORITY,
+                    &cfg,
+                    &tls_material,
+                    &args,
+                    Path::new(conf_path),
+                    pq_enabled,
+                )
+                .await;
+            }
+            return lab::h2_wg_chain::run_h2_wg_chain(
+                h2_remote_addr,
+                MASQUE_SERVER_NAME,
+                MASQUE_AUTHORITY,
+                &cfg,
+                &tls_material,
+                &args,
+                Path::new(conf_path),
+                pq_enabled,
+            )
+            .await;
+        }
+        let profile = wireguard::WireGuardProfile::from_conf_file(Path::new(conf_path), args.mtu)?;
+        println!("[CONNECT] Connecting via WireGuard (.conf) to {} ...", profile.endpoint);
+        return wireguard::run_wireguard_mode(profile, &[]).await;
+    }
+
+    let mtu = args.mtu.unwrap_or(tun_dev::TUN_MTU);
+    let cfg = config::Config::load_from_file(CONFIG_PATH)?;
+    if args.wg || args.wg_legacy {
+        let wg_cfg = cfg.wireguard.as_ref().context(
+            "config.json has no `wireguard` profile; run `warp-lite register --force` first",
+        )?;
+        let profile = wireguard::WireGuardProfile::from_warp_config(
+            wg_cfg,
+            args.endpoint.as_deref().or(cfg.endpoint.as_deref()),
+            args.ipv6,
+            args.wg_legacy,
+            mtu,
+        )?;
+        println!("[CONNECT] Connecting via WireGuard (WARP) to {} ...", profile.endpoint);
+        return wireguard::run_wireguard_mode(profile, &cfg.exclude_ips).await;
+    }
+
+    let tls_material = tls::prepare_tls_material(&cfg)?;
+    let src_ip: Ipv4Addr = parse_config_ip(&cfg.ipv4, "ipv4")?;
+    let _: Ipv6Addr = parse_config_ip(&cfg.ipv6, "ipv6")?;
+
+    let raw_endpoint = args
+        .endpoint
+        .as_deref()
+        .or(cfg.endpoint.as_deref())
+        .unwrap_or(if args.ipv6 {
+            &cfg.endpoint_v6
+        } else {
+            &cfg.endpoint_v4
+        });
+
+    let pq_enabled = !args.no_pq;
+    let remote_addr = parse_endpoint(raw_endpoint, DEFAULT_ENDPOINT_PORT)?;
+    if args.h2 {
+        println!("[CONNECT] Connecting via HTTP/2 (MASQUE/BoringSSL) to {remote_addr} ...");
+        return run_h2_mode(remote_addr, &cfg, &tls_material, &args, mtu, pq_enabled).await;
+    }
+
+    masque_h3::run_h3_mode(
+        remote_addr,
+        MASQUE_SERVER_NAME,
+        MASQUE_AUTHORITY,
+        src_ip,
+        &cfg,
+        &tls_material,
+        mtu,
+        pq_enabled,
+    )
+    .await
+}
+
+/// Runs the MASQUE tunnel over TCP/BoringSSL and HTTP/2.
+async fn run_h2_mode(
+    remote_addr: SocketAddr,
+    cfg: &config::Config,
+    tls_material: &tls::TlsMaterial,
+    args: &cli::ConnectArgs,
+    mtu: u16,
+    pq_enabled: bool,
+) -> anyhow::Result<()> {
+    let client_cert_der = read_first_pem_der(tls_material.cert_pem_file.path())?;
+    let client_key_der = read_first_pem_der(tls_material.key_pem_file.path())?;
+    let expected_spki_der = if args.insecure {
+        Vec::new()
+    } else {
+        read_first_pem_der(Path::new("endpoint_pub_key.pem"))
+            .unwrap_or_else(|_| tls_material.endpoint_pub_key_spki_der.clone())
+    };
+
+    let connect_uri = format!("https://{MASQUE_AUTHORITY}/");
+    let h2_tunnel = masque_h2::connect_h2(
+        remote_addr,
+        MASQUE_SERVER_NAME,
+        &connect_uri,
+        &client_cert_der,
+        &client_key_der,
+        &expected_spki_der,
+        args.insecure,
+        pq_enabled,
+    )
+    .await?;
+
+    let tun = Arc::new(tun_dev::create_tun_device_with_mtu(
+        Some(cfg.ipv4.as_str()),
+        Some(cfg.ipv6.as_str()),
+        mtu,
+    )?);
+    let (tx_to_h2, rx_from_bridge) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
+    let (tx_to_bridge, rx_from_h2) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
+
+    let _route_guard =
+        route::RouteGuard::apply_with_fw("warp0", remote_addr.ip(), &cfg.exclude_ips, Some(0))
+            .map_err(|err| anyhow!("failed to configure routes: {err}"))?;
+
+    let tun_bridge = Arc::clone(&tun);
+    tokio::spawn(async move {
+        if let Err(err) =
+            bridge::run_tunnel_bridge_with_mtu(tun_bridge, "H2/TCP", mtu, tx_to_h2, rx_from_h2)
+                .await
+        {
+            eprintln!("[BRIDGE] exited with error: {err}");
+        }
+    });
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            println!("\n[SHUTDOWN] Ctrl+C received, cleaning up routes and exiting...");
+        }
+        res = masque_h2::run_h2_io(h2_tunnel, rx_from_bridge, tx_to_bridge) => {
+            if let Err(err) = res {
+                eprintln!("[H2] tunnel exited with error: {err}");
+            }
+        }
+    }
+
+    drop(_route_guard);
+    drop(tun);
+    Ok(())
+}
+
+/// Connects a local UDP socket via Tokio and tunes its send/receive buffers.
+pub async fn build_connected_udp_socket(
+    remote_addr: SocketAddr,
+    buffer_bytes: usize,
+) -> anyhow::Result<UdpSocket> {
+    let local_bind = if remote_addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let udp = UdpSocket::bind(local_bind)
+        .await
+        .with_context(|| format!("failed to bind local UDP socket on {local_bind}"))?;
+    let sock_ref = SockRef::from(&udp);
+    let _ = sock_ref.set_recv_buffer_size(buffer_bytes);
+    let _ = sock_ref.set_send_buffer_size(buffer_bytes);
+    udp.connect(remote_addr)
+        .await
+        .with_context(|| format!("failed to connect UDP socket to {remote_addr}"))?;
+    Ok(udp)
+}
+
+/// Parses an endpoint string supporting IPv4, IPv6, IPv4:port, and [IPv6]:port.
+pub fn parse_endpoint(raw: &str, default_port: u16) -> anyhow::Result<SocketAddr> {
+    let s = raw.trim();
+    if let Ok(sock) = s.parse::<SocketAddr>() {
+        return Ok(sock);
+    }
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, default_port));
+    }
+    bail!("Invalid endpoint '{raw}'. Use IP, IP:PORT, or [IPv6]:PORT")
+}
+
+/// Extracts and parses a bare IP address from a config string that may include CIDR notation.
+pub(crate) fn parse_config_ip<T: std::str::FromStr>(raw: &str, field: &str) -> anyhow::Result<T>
+where
+    T::Err: std::fmt::Display,
+{
+    let ip = raw.split('/').next().unwrap_or(raw).trim();
+    if ip.is_empty() {
+        bail!("missing required `{field}` in config.json");
+    }
+    ip.parse::<T>()
+        .map_err(|err| anyhow!("invalid `{field}` in config.json ({ip}): {err}"))
+}
+
+/// Reads the first PEM block from a file and returns its decoded DER bytes.
+pub(crate) fn read_first_pem_der(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read PEM file: {}", path.display()))?;
+    let parsed = pem::parse(raw).context("failed to parse PEM block")?;
+    Ok(parsed.into_contents())
+}

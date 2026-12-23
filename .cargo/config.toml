@@ -1,0 +1,13 @@
+[target.x86_64-pc-windows-gnu]
+rustflags = [
+    "-L", "native=/usr/lib/gcc/x86_64-w64-mingw32/13-win32",
+    "-C", "link-arg=-static-libgcc",
+    "-C", "link-arg=-static-libstdc++",
+    "-C", "link-arg=-Wl,-Bstatic",
+    "-C", "link-arg=-lstdc++",
+    "-C", "link-arg=-lpthread",
+    "-C", "link-arg=-Wl,-Bdynamic",
+]
+
+[env]
+BORING_BSSL_RUST_CPPLIB = "static=stdc++"
