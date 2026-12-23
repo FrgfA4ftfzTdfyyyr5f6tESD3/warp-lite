@@ -12,38 +12,25 @@ permissions:
 jobs:
   build:
     name: Build (${{ matrix.asset_name }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-gnu
             asset_name: warp-lite-linux-x86_64
             archive: tar.gz
             bin: warp-lite
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            asset_name: warp-lite-linux-aarch64
-            archive: tar.gz
-            bin: warp-lite
-          - os: ubuntu-latest
-            target: x86_64-pc-windows-gnu
+          - target: x86_64-pc-windows-gnu
             asset_name: warp-lite-windows-x86_64
             archive: zip
             bin: warp-lite.exe
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset_name: warp-lite-macos-aarch64
-            archive: tar.gz
-            bin: warp-lite
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake clang libclang-dev pkg-config
