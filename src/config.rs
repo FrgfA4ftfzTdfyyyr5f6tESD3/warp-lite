@@ -28,6 +28,8 @@ pub struct Config {
     pub private_key: String,
     #[serde(default)]
     pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
     pub endpoint_v4: String,
     pub endpoint_v6: String,
     pub endpoint_pub_key: String,
@@ -73,6 +75,7 @@ impl Config {
         Ok(Self {
             private_key: STANDARD.encode(priv_key_der),
             endpoint: None,
+            sni: None,
             endpoint_v4: ep_v4,
             endpoint_v6: ep_v6,
             endpoint_pub_key,

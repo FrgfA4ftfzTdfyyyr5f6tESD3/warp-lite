@@ -66,6 +66,9 @@ pub struct ConnectArgs {
     /// Override the WARP WireGuard/H3 endpoint in 3-tunnel roaming/migration mode (IPv4:PORT or [IPv6]:PORT)
     #[arg(long, value_name = "IP[:PORT]")]
     pub warp_endpoint: Option<String>,
+    /// Set and persist a custom TLS SNI hostname (applies to H2, H3, and chaining modes; use `reset` to restore default)
+    #[arg(long, value_name = "HOSTNAME")]
+    pub sni: Option<String>,
     /// Set the TUN interface MTU (576..=9000); defaults to .conf MTU or 1280
     #[arg(long, value_parser = clap::value_parser!(u16).range(576..=9000))]
     pub mtu: Option<u16>,
@@ -86,6 +89,7 @@ impl Default for ConnectArgs {
             no_pq: false,
             roam: false,
             warp_endpoint: None,
+            sni: None,
             mtu: None,
         }
     }

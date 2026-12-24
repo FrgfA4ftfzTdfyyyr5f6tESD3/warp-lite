@@ -35,7 +35,8 @@ async fn main() -> anyhow::Result<()> {
 
     if let Some(conf_path) = args.wg_conf.as_deref() {
         if args.h2 {
-            let cfg = config::Config::load_from_file(CONFIG_PATH)?;
+            let mut cfg = config::Config::load_from_file(CONFIG_PATH)?;
+            let sni = resolve_and_persist_sni(&mut cfg, args.sni.as_deref())?;
             let tls_material = tls::prepare_tls_material(&cfg)?;
             let raw_endpoint = args
                 .endpoint
@@ -51,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
             if args.h3 {
                 return lab::warp_h3_migrate::run_warp_h3_migrate_over_h2_chain(
                     h2_remote_addr,
-                    MASQUE_SERVER_NAME,
+                    &sni,
                     MASQUE_AUTHORITY,
                     &cfg,
                     &tls_material,
@@ -67,7 +68,7 @@ async fn main() -> anyhow::Result<()> {
             if args.wg {
                 return lab::warp_wg_roam::run_warp_wg_roam_over_h2_chain(
                     h2_remote_addr,
-                    MASQUE_SERVER_NAME,
+                    &sni,
                     MASQUE_AUTHORITY,
                     &cfg,
                     &tls_material,
@@ -80,7 +81,7 @@ async fn main() -> anyhow::Result<()> {
             if args.roam {
                 return lab::wg_roam::run_wg_roam_over_h2(
                     h2_remote_addr,
-                    MASQUE_SERVER_NAME,
+                    &sni,
                     MASQUE_AUTHORITY,
                     &cfg,
                     &tls_material,
@@ -92,7 +93,7 @@ async fn main() -> anyhow::Result<()> {
             }
             return lab::h2_wg_chain::run_h2_wg_chain(
                 h2_remote_addr,
-                MASQUE_SERVER_NAME,
+                &sni,
                 MASQUE_AUTHORITY,
                 &cfg,
                 &tls_material,
@@ -108,7 +109,8 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let mtu = args.mtu.unwrap_or(tun_dev::TUN_MTU);
-    let cfg = config::Config::load_from_file(CONFIG_PATH)?;
+    let mut cfg = config::Config::load_from_file(CONFIG_PATH)?;
+    let sni = resolve_and_persist_sni(&mut cfg, args.sni.as_deref())?;
     if args.wg || args.wg_legacy {
         let wg_cfg = cfg.wireguard.as_ref().context(
             "config.json has no `wireguard` profile; run `warp-lite register --force` first",
@@ -142,12 +144,12 @@ async fn main() -> anyhow::Result<()> {
     let remote_addr = parse_endpoint(raw_endpoint, DEFAULT_ENDPOINT_PORT)?;
     if args.h2 {
         println!("[CONNECT] Connecting via HTTP/2 (MASQUE/BoringSSL) to {remote_addr} ...");
-        return run_h2_mode(remote_addr, &cfg, &tls_material, &args, mtu, pq_enabled).await;
+        return run_h2_mode(remote_addr, &sni, &cfg, &tls_material, &args, mtu, pq_enabled).await;
     }
 
     masque_h3::run_h3_mode(
         remote_addr,
-        MASQUE_SERVER_NAME,
+        &sni,
         MASQUE_AUTHORITY,
         src_ip,
         &cfg,
@@ -158,9 +160,34 @@ async fn main() -> anyhow::Result<()> {
     .await
 }
 
+/// Resolves the effective TLS SNI and persists `--sni` changes to `config.json`.
+fn resolve_and_persist_sni(cfg: &mut config::Config, cli_sni: Option<&str>) -> anyhow::Result<String> {
+    if let Some(raw) = cli_sni {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("default")
+            || trimmed.eq_ignore_ascii_case("reset")
+        {
+            cfg.sni = None;
+            cfg.save(CONFIG_PATH)?;
+            println!("[CONFIG] Reset default SNI to {MASQUE_SERVER_NAME}");
+            return Ok(MASQUE_SERVER_NAME.to_string());
+        }
+        cfg.sni = Some(trimmed.to_string());
+        cfg.save(CONFIG_PATH)?;
+        println!("[CONFIG] Saved default SNI: {trimmed}");
+        return Ok(trimmed.to_string());
+    }
+    Ok(cfg
+        .sni
+        .clone()
+        .unwrap_or_else(|| MASQUE_SERVER_NAME.to_string()))
+}
+
 /// Runs the MASQUE tunnel over TCP/BoringSSL and HTTP/2.
 async fn run_h2_mode(
     remote_addr: SocketAddr,
+    sni: &str,
     cfg: &config::Config,
     tls_material: &tls::TlsMaterial,
     args: &cli::ConnectArgs,
@@ -179,7 +206,7 @@ async fn run_h2_mode(
     let connect_uri = format!("https://{MASQUE_AUTHORITY}/");
     let h2_tunnel = masque_h2::connect_h2(
         remote_addr,
-        MASQUE_SERVER_NAME,
+        sni,
         &connect_uri,
         &client_cert_der,
         &client_key_der,
