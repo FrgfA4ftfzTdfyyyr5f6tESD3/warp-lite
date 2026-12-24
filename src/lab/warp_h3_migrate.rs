@@ -621,7 +621,7 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
                                 "warp0",
                                 h3_remote_addr.ip(),
                                 &cfg.exclude_ips,
-                                None,
+                                Some(0),
                             )
                             .map_err(|err| anyhow!("failed to configure routes: {err}"))?;
                             _route_guard = Some(guard);
