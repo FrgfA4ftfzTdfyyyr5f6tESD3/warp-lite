@@ -6,10 +6,13 @@ A lightweight, userspace Cloudflare WARP client in Rust supporting **MASQUE (HTT
 
 ## Core Stack
 
-- **QUIC / HTTP/3 (MASQUE `CONNECT-IP`)**: [`tokio-quiche`](https://crates.io/crates/tokio-quiche) + BoringSSL mTLS & Post-Quantum (`X25519MLKEM768`)
-- **HTTP/2 over TLS/TCP (MASQUE)**: [`boring`](https://crates.io/crates/boring) / [`tokio-boring`](https://crates.io/crates/tokio-boring) + [`h2`](https://crates.io/crates/h2)
-- **Userspace WireGuard**: [`boringtun`](https://crates.io/crates/boringtun)
-- **In-Memory Chaining Stack**: [`netstack-smoltcp`](https://crates.io/crates/netstack-smoltcp) (chains tunnels in RAM without extra OS TUN adapters)
+Minimal **7-crate** dependency footprint (`quiche`, `boring`, `tokio-boring`, `boringtun`, `tun-rs`, `tokio`, `socket2`) with hand-written protocol and utility layers in `std`:
+
+- **QUIC / HTTP/3 (MASQUE `CONNECT-IP`)**: raw [`quiche`](https://crates.io/crates/quiche) (`sans-io`) + in-memory BoringSSL mTLS & Post-Quantum (`X25519MLKEM768`)
+- **HTTP/2 over TLS/TCP (MASQUE)**: hand-written RFC 9113 HTTP/2 + RFC 9297 `DATAGRAM` capsule client over [`boring`](https://crates.io/crates/boring) / [`tokio-boring`](https://crates.io/crates/tokio-boring)
+- **Userspace WireGuard**: [`boringtun`](https://crates.io/crates/boringtun) (`0xC0` modern & legacy)
+- **In-Memory Chaining & Raw Packets**: hand-written `net_raw` IPv4/IPv6/UDP/ICMP stack (zero extra OS TUN adapters)
+- **Pure-`std` Infrastructure**: custom JSON DOM, Base64, CLI parser, HTTP/1.1 registration (with Windows `crypt32.dll` ROOT store CA loading), and error handling
 - **TUN & System Routing**: [`tun-rs`](https://crates.io/crates/tun-rs) + automated Windows routes/DNS & firewall rules
 
 ---
@@ -36,7 +39,7 @@ Because `H2` over TCP is resilient to UDP/WireGuard handshake filtering, all mul
   - Chains `H2 (1450) -> WG2 .conf (1350) -> WARP-0xC0` (`0xc1/0xc2` preserving the assigned 4-byte `session_affinity_tag`), then roams `WARP-0xC0` onto a direct OS UDP socket and closes `H2` & `WG2`.
 - **Mode 3 (H3) — 3-Tunnel WARP QUIC/H3 Migration (`--h2 --wg-conf <PATH> --h3`)**:
   - Chains `H2 (1450) -> WG2 .conf (1350) -> WARP H3` using an independent `quic_migration` profile in `config.json`.
-  - Uses a **pre-bound fixed OS `UdpSocket`** with a lock-free `AtomicBool` relay (`SwitchableTx` / `SwitchableRx`) so `tokio-quiche` never re-binds or changes its source port (compatible with `disable_active_migration = true`).
+  - Uses a **pre-bound fixed OS `UdpSocket`** with a `SwitchableRelay` keeping `quiche`'s `local_addr` constant so the switch is handled as seamless passive NAT rebinding without changing the source port.
   - Runs 3 staged phases (pre-switch chain pings -> direct-path probe -> `warp0` creation & system routes) with `udp_payload_size = 1350` for `MTU = 1280`.
 
 ---
@@ -65,6 +68,8 @@ warp-lite connect [OPTIONS]    # Connect (default subcommand)
 - `--wg-conf <PATH>` — Standard WireGuard `.conf` path
 - `--roam` — Roam 2-tunnel `.conf` WireGuard to direct UDP after H2 handshake
 - `--warp-endpoint <IP[:PORT]>` — Override WARP WireGuard/H3 endpoint in 3-tunnel mode
+- `--sni <HOST>` — Override and persist TLS SNI in `config.json` across H2, H3, and chaining modes
+- `--cover-file <PATH>` — Pre-warm direct UDP sockets using a `.hex` / `.bin` packet sequence (Protocol 19)
 - `--mtu <576..=9000>` — Override TUN MTU (default `1280`)
 - `--insecure` — Skip SPKI public key pinning in H2 mode
 - `--no-pq` — Disable Post-Quantum TLS curves (`X25519MLKEM768`)
