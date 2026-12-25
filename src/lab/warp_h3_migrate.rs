@@ -165,16 +165,27 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
         };
     let quic_tls = quic_tls_owned.as_ref().unwrap_or(tls_material);
 
+    let wg2_profile =
+        wireguard::WireGuardProfile::from_conf_file(wg_conf_path, Some(CHAIN_WG2_MTU as u16))?;
+    let t3_use_v6 = super::resolve_strict_chain_ipv6(
+        "H3-MIGRATE-LAB",
+        h2_remote_addr,
+        wg2_profile.endpoint,
+        wg2_profile.ipv6.is_some(),
+        wg2_profile.ipv4.is_some(),
+    )?;
+
     let raw_h3_ep = args
         .warp_endpoint
         .as_deref()
         .or(quic_cfg.endpoint.as_deref())
-        .unwrap_or(if args.ipv6 {
+        .unwrap_or(if t3_use_v6 {
             &quic_cfg.endpoint_v6
         } else {
             &quic_cfg.endpoint_v4
         });
     let h3_remote_addr = crate::parse_endpoint(raw_h3_ep, crate::DEFAULT_ENDPOINT_PORT)?;
+    super::validate_t3_endpoint_family("H3-MIGRATE-LAB", t3_use_v6, h3_remote_addr)?;
     let src_ip: Ipv4Addr = crate::parse_config_ip(&quic_cfg.ipv4, "ipv4")?;
 
     let direct_udp = Arc::new(
@@ -185,9 +196,6 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
         "[H3-MIGRATE-LAB] Pre-bound fixed direct UDP socket: {} -> {}",
         direct_local_addr, h3_remote_addr
     );
-
-    let wg2_profile =
-        wireguard::WireGuardProfile::from_conf_file(wg_conf_path, Some(CHAIN_WG2_MTU as u16))?;
 
     println!(
         "[H3-MIGRATE-LAB] Mode 3 (WARP-H3): H2 ({}, RAM MTU={}) -> WG2 (.conf {}, RAM MTU={}) -> WARP H3 ({}), then direct migrate (TUN MTU={})",

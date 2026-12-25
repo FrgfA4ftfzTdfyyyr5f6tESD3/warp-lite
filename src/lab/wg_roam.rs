@@ -44,6 +44,12 @@ pub async fn run_wg_roam_over_h2(
         wg_profile.endpoint,
         wg_mtu
     );
+    if !h2_remote_addr.is_ipv6() && wg_profile.endpoint.is_ipv6() {
+        println!(
+            "[ROAM-LAB] Warning: Tunnel 1 (H2) is IPv4, but .conf endpoint {} is IPv6; direct roam will fail if this host lacks IPv6.",
+            wg_profile.endpoint
+        );
+    }
 
     let h2_v4: Ipv4Addr = crate::parse_config_ip(&cfg.ipv4, "ipv4")?;
     let h2_v6: Ipv6Addr = crate::parse_config_ip(&cfg.ipv6, "ipv6")?;

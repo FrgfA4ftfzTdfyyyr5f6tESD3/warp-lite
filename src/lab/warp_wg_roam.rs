@@ -39,17 +39,24 @@ pub async fn run_warp_wg_roam_over_h2_chain(
     let wg_cfg = cfg.wireguard.as_ref().context(
         "config.json has no `wireguard` profile; run `warp-lite register --force` first",
     )?;
+    let wg2_profile =
+        wireguard::WireGuardProfile::from_conf_file(wg_conf_path, Some(CHAIN_WG2_MTU as u16))?;
+    let t3_use_v6 = super::resolve_strict_chain_ipv6(
+        "WARP-ROAM-LAB",
+        h2_remote_addr,
+        wg2_profile.endpoint,
+        wg2_profile.ipv6.is_some(),
+        wg2_profile.ipv4.is_some(),
+    )?;
     let warp_profile = wireguard::WireGuardProfile::from_warp_config(
         wg_cfg,
         args.warp_endpoint.as_deref(),
-        args.ipv6,
+        t3_use_v6,
         false,
         raw_warp_mtu,
     )?;
+    super::validate_t3_endpoint_family("WARP-ROAM-LAB", t3_use_v6, warp_profile.endpoint)?;
     let warp_mtu = warp_profile.mtu.clamp(ROAM_WARP_MTU_MIN, ROAM_WARP_MTU_MAX);
-
-    let wg2_profile =
-        wireguard::WireGuardProfile::from_conf_file(wg_conf_path, Some(CHAIN_WG2_MTU as u16))?;
 
     println!(
         "[WARP-ROAM-LAB] Mode 3 (WARP-0xC0): H2 ({}, RAM MTU={}) -> WG2 (.conf {}, RAM MTU={}) -> WARP-0xC0 ({}), then direct roam (TUN MTU={})",
@@ -78,7 +85,10 @@ pub async fn run_warp_wg_roam_over_h2_chain(
         "[WARP-ROAM-LAB][H2] Tunnel 1 established! Waiting {}s before chaining WG2 ...",
         super::INTER_TUNNEL_SETTLE_SECS
     );
-    tokio::time::sleep(std::time::Duration::from_secs(super::INTER_TUNNEL_SETTLE_SECS)).await;
+    tokio::time::sleep(std::time::Duration::from_secs(
+        super::INTER_TUNNEL_SETTLE_SECS,
+    ))
+    .await;
 
     let wg2_local_port: u16 = crate::util::rand_u16_range(49152, 65535);
     let wg2_local_addr = match wg2_profile.endpoint.ip() {
@@ -117,7 +127,10 @@ pub async fn run_warp_wg_roam_over_h2_chain(
         "[WARP-ROAM-LAB][WG2] Tunnel 2 established over H2! Waiting {}s before chaining WARP-0xC0 ...",
         super::INTER_TUNNEL_SETTLE_SECS
     );
-    tokio::time::sleep(std::time::Duration::from_secs(super::INTER_TUNNEL_SETTLE_SECS)).await;
+    tokio::time::sleep(std::time::Duration::from_secs(
+        super::INTER_TUNNEL_SETTLE_SECS,
+    ))
+    .await;
 
     let warp_local_ip = match warp_profile.endpoint.ip() {
         IpAddr::V4(_) => wg2_profile
@@ -291,9 +304,8 @@ pub async fn run_warp_wg_roam_over_h2_chain(
         super::POST_HANDSHAKE_SETTLE_SECS,
         warp_profile.endpoint
     );
-    let udp =
-        crate::build_connected_udp_socket(warp_profile.endpoint, super::WG_UDP_BUFFER_BYTES)
-            .await?;
+    let udp = crate::build_connected_udp_socket(warp_profile.endpoint, super::WG_UDP_BUFFER_BYTES)
+        .await?;
 
     let settle = tokio::time::sleep(std::time::Duration::from_secs(
         super::POST_HANDSHAKE_SETTLE_SECS,

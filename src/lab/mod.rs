@@ -504,5 +504,86 @@ pub(crate) async fn run_direct_roam_loop(
 
 /// Builds a minimal IPv4 ICMP Echo Request packet to `1.1.1.1` for forcing a guaranteed Type 4 roaming probe.
 pub(crate) fn build_roam_icmp_probe(src_v4: std::net::Ipv4Addr) -> Vec<u8> {
-    crate::net_raw::build_icmpv4_echo(src_v4, std::net::Ipv4Addr::new(1, 1, 1, 1), 0x4d4c, 1, b"roam")
+    crate::net_raw::build_icmpv4_echo(
+        src_v4,
+        std::net::Ipv4Addr::new(1, 1, 1, 1),
+        0x4d4c,
+        1,
+        b"roam",
+    )
+}
+
+/// Enforces strict IP family alignment across all 3 tunnels (all IPv6 or all IPv4) based on Tunnel 1 (`H2`).
+pub(super) fn resolve_strict_chain_ipv6(
+    label: &str,
+    h2_remote_addr: SocketAddr,
+    wg2_endpoint: SocketAddr,
+    wg2_has_ipv6: bool,
+    wg2_has_ipv4: bool,
+) -> Result<bool> {
+    let want_v6 = h2_remote_addr.is_ipv6();
+    let family = if want_v6 { "IPv6" } else { "IPv4" };
+
+    if wg2_endpoint.is_ipv6() != want_v6 {
+        crate::bail!(
+            "[{label}] Tunnel 1 (H2={h2_remote_addr}) is {family}, so Tunnel 2 .conf Endpoint ({wg2_endpoint}) must also be {family}"
+        );
+    }
+
+    let has_addr = if want_v6 { wg2_has_ipv6 } else { wg2_has_ipv4 };
+    if !has_addr {
+        crate::bail!(
+            "[{label}] Tunnel 1 (H2={h2_remote_addr}) is {family}, so Tunnel 2 .conf must have an {family} Address"
+        );
+    }
+
+    Ok(want_v6)
+}
+
+/// Validates that the resolved Tunnel 3 endpoint (including manual `--warp-endpoint`) matches the chain's IP family.
+pub(super) fn validate_t3_endpoint_family(
+    label: &str,
+    want_v6: bool,
+    t3_endpoint: SocketAddr,
+) -> Result<()> {
+    if t3_endpoint.is_ipv6() != want_v6 {
+        let family = if want_v6 { "IPv6" } else { "IPv4" };
+        crate::bail!(
+            "[{label}] Tunnel 3 endpoint ({t3_endpoint}) must be {family} to match Tunnel 1 and Tunnel 2"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_strict_chain_ipv6, validate_t3_endpoint_family};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn strict_3tunnel_family_enforces_all_v4_or_all_v6() {
+        let v4_ep = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(162, 159, 198, 2)), 443);
+        let v6_ep = SocketAddr::new(
+            IpAddr::V6("2606:4700:103::2".parse::<Ipv6Addr>().unwrap()),
+            443,
+        );
+
+        // All IPv6 / All IPv4 succeed
+        assert!(resolve_strict_chain_ipv6("TEST", v6_ep, v6_ep, true, true).unwrap());
+        assert!(!resolve_strict_chain_ipv6("TEST", v4_ep, v4_ep, true, true).unwrap());
+        assert!(validate_t3_endpoint_family("TEST", true, v6_ep).is_ok());
+        assert!(validate_t3_endpoint_family("TEST", false, v4_ep).is_ok());
+
+        // Mismatched Tunnel 2 endpoint fails
+        assert!(resolve_strict_chain_ipv6("TEST", v6_ep, v4_ep, true, true).is_err());
+        assert!(resolve_strict_chain_ipv6("TEST", v4_ep, v6_ep, true, true).is_err());
+
+        // Missing matching Tunnel 2 Address fails
+        assert!(resolve_strict_chain_ipv6("TEST", v6_ep, v6_ep, false, true).is_err());
+        assert!(resolve_strict_chain_ipv6("TEST", v4_ep, v4_ep, true, false).is_err());
+
+        // Mismatched Tunnel 3 endpoint (e.g. manual --warp-endpoint) fails
+        assert!(validate_t3_endpoint_family("TEST", true, v4_ep).is_err());
+        assert!(validate_t3_endpoint_family("TEST", false, v6_ep).is_err());
+    }
 }
