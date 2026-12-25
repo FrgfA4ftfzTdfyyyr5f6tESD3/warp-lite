@@ -1,30 +1,22 @@
-use anyhow::{Context, anyhow, bail};
-use boring::ssl::{SslContextBuilder, SslFiletype, SslInfoCallbackMode, SslMethod};
+use crate::error::{Context, Result};
+use crate::{anyhow, bail};
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use datagram_socket::{DatagramSocketRecv, DatagramSocketSend};
-use etherparse::PacketBuilder;
-use futures::{SinkExt, StreamExt};
-use netstack_smoltcp::StackBuilder;
-use rand::Rng;
-use std::io;
+use quiche::h3::NameValue;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context as TaskContext, Poll, Waker};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 
-use crate::{cli, config, datagram, icmp, packet, route, tls, tun_dev, wireguard};
+use crate::{cli, config, datagram, icmp, masque_h3, packet, route, tls, tun_dev, wireguard};
 
 const CHAIN_WG2_MTU: usize = 1350;
 const MIGRATE_H3_MTU_MIN: u16 = 1280;
 const MIGRATE_H3_MTU_MAX: u16 = 1420;
 const H3_UDP_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const MAX_UDP_PACKET_SIZE: usize = 65_535;
 const PHASE1_INITIAL_WAIT_MS: u64 = 1500;
 const PHASE1_PING_COUNT: u8 = 5;
 const PHASE2_PING_COUNT: u8 = 5;
@@ -33,148 +25,88 @@ const PHASE_PING_INTERVAL_MS: u64 = 1000;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 const PING_TARGET: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
 
-struct SwitchableTx {
+struct SwitchableRelay {
+    use_direct: bool,
     tx_tunnel2: mpsc::Sender<Vec<u8>>,
-    direct_udp: Arc<UdpSocket>,
-    use_direct: Arc<AtomicBool>,
-    direct_tx_count: Arc<AtomicUsize>,
-}
-
-impl DatagramSocketSend for SwitchableTx {
-    fn poll_send(&self, cx: &mut TaskContext<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        if self.use_direct.load(Ordering::Acquire) {
-            let res = self.direct_udp.poll_send(cx, buf);
-            if let Poll::Ready(Ok(n)) = &res {
-                let c = self.direct_tx_count.fetch_add(1, Ordering::Relaxed) + 1;
-                if c <= 5 {
-                    println!("[H3-MIGRATE-LAB][TX->DIRECT] packet #{c} ({n}B)");
-                }
-            }
-            res
-        } else {
-            if let Err(err) = self.tx_tunnel2.try_send(buf.to_vec()) {
-                eprintln!("[H3-MIGRATE-LAB][TX->WG2] channel drop: {err}");
-            }
-            Poll::Ready(Ok(buf.len()))
-        }
-    }
-
-    fn poll_send_to(
-        &self,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-        _addr: SocketAddr,
-    ) -> Poll<io::Result<usize>> {
-        self.poll_send(cx, buf)
-    }
-}
-
-struct SwitchableRx {
     rx_tunnel2: mpsc::Receiver<Vec<u8>>,
     direct_udp: Arc<UdpSocket>,
-    use_direct: Arc<AtomicBool>,
-    rx_waker: Arc<Mutex<Option<Waker>>>,
-    direct_rx_seen: Arc<AtomicBool>,
-    direct_rx_notify: Arc<Notify>,
+    direct_tx_count: usize,
+    direct_rx_seen: bool,
+    tunnel2_local_addr: SocketAddr,
     peer_addr: SocketAddr,
 }
 
-impl SwitchableRx {
-    fn poll_direct_udp(
-        &mut self,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let before = buf.filled().len();
-        let res = self.direct_udp.poll_recv(cx, buf);
-        if let Poll::Ready(Ok(())) = &res {
-            let got = buf.filled().len().saturating_sub(before);
-            if got > 0 && !self.direct_rx_seen.swap(true, Ordering::SeqCst) {
+impl SwitchableRelay {
+    fn local_addr(&self) -> SocketAddr {
+        self.tunnel2_local_addr
+    }
+
+    async fn send_pkt(&mut self, buf: &[u8]) -> Result<()> {
+        if self.use_direct {
+            let n = self.direct_udp.send(buf).await.context("direct UDP send failed")?;
+            self.direct_tx_count += 1;
+            if self.direct_tx_count <= 5 {
+                println!("[H3-MIGRATE-LAB][TX->DIRECT] packet #{} ({n}B)", self.direct_tx_count);
+            }
+        } else if let Err(err) = self.tx_tunnel2.try_send(buf.to_vec()) {
+            eprintln!("[H3-MIGRATE-LAB][TX->WG2] channel drop: {err}");
+        }
+        Ok(())
+    }
+
+    async fn recv_pkt(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if self.use_direct {
+            let got = self.direct_udp.recv(buf).await.context("direct UDP recv failed")?;
+            if got > 0 && !self.direct_rx_seen {
+                self.direct_rx_seen = true;
                 println!(
-                    "[H3-MIGRATE-LAB] Verified RX on direct UDP socket ({} bytes from {}); H3 migration stabilized!",
-                    got, self.peer_addr
+                    "[H3-MIGRATE-LAB] Verified RX on direct UDP socket ({got} bytes from {}); H3 migration stabilized!",
+                    self.peer_addr
                 );
-                self.direct_rx_notify.notify_waiters();
             }
+            Ok(got)
+        } else {
+            let pkt = self
+                .rx_tunnel2
+                .recv()
+                .await
+                .context("tunnel 2 RX channel closed")?;
+            let copy_len = pkt.len().min(buf.len());
+            buf[..copy_len].copy_from_slice(&pkt[..copy_len]);
+            Ok(copy_len)
         }
-        res
     }
 }
 
-impl DatagramSocketRecv for SwitchableRx {
-    fn poll_recv(&mut self, cx: &mut TaskContext<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        if self.use_direct.load(Ordering::Acquire) {
-            return self.poll_direct_udp(cx, buf);
-        }
-
-        *self.rx_waker.lock().unwrap() = Some(cx.waker().clone());
-        if self.use_direct.load(Ordering::Acquire) {
-            return self.poll_direct_udp(cx, buf);
-        }
-
-        match Pin::new(&mut self.rx_tunnel2).poll_recv(cx) {
-            Poll::Ready(Some(pkt)) => {
-                let copy_len = pkt.len().min(buf.remaining());
-                buf.put_slice(&pkt[..copy_len]);
-                Poll::Ready(Ok(()))
+async fn flush_quic_relay(
+    conn: &mut quiche::Connection,
+    relay: &mut SwitchableRelay,
+    out_buf: &mut [u8],
+) -> Result<()> {
+    loop {
+        match conn.send(out_buf) {
+            Ok((write, _send_info)) => {
+                relay.send_pkt(&out_buf[..write]).await?;
             }
-            Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "tunnel 2 RX channel closed",
-            ))),
-            Poll::Pending => Poll::Pending,
+            Err(quiche::Error::Done) => break,
+            Err(err) => bail!("quiche conn.send failed: {err}"),
         }
     }
-
-    fn poll_recv_from(
-        &mut self,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<SocketAddr>> {
-        self.poll_recv(cx, buf).map_ok(|()| self.peer_addr)
-    }
-}
-
-struct LabH3TlsHook {
-    pq_enabled: bool,
-}
-
-impl tokio_quiche::quic::ConnectionHook for LabH3TlsHook {
-    fn create_custom_ssl_context_builder(
-        &self,
-        settings: tokio_quiche::settings::TlsCertificatePaths<'_>,
-    ) -> Option<SslContextBuilder> {
-        let mut builder = SslContextBuilder::new(SslMethod::tls()).ok()?;
-        builder.set_certificate_chain_file(settings.cert).ok()?;
-        builder
-            .set_private_key_file(settings.private_key, SslFiletype::PEM)
-            .ok()?;
-        if !self.pq_enabled {
-            builder
-                .set_curves_list("X25519:P-256:P-384:P-521")
-                .ok()?;
-        }
-        builder.set_info_callback(|ssl, mode, _| {
-            if mode == SslInfoCallbackMode::HANDSHAKE_DONE {
-                tls::log_negotiated_tls("H3", ssl);
-            }
-        });
-        Some(builder)
-    }
+    Ok(())
 }
 
 enum MigratePhase {
     Idle,
     Phase1WaitInitial {
-        flow: tokio_quiche::http3::driver::DatagramFlowInfo,
+        flow_id: u64,
         until: tokio::time::Instant,
     },
     Phase1Pinging {
-        flow: tokio_quiche::http3::driver::DatagramFlowInfo,
+        flow_id: u64,
         remaining: u8,
     },
     Phase2DirectPinging {
-        flow: tokio_quiche::http3::driver::DatagramFlowInfo,
+        flow_id: u64,
         remaining: u8,
     },
     Phase3WaitRoutes {
@@ -200,7 +132,8 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
     args: &cli::ConnectArgs,
     wg_conf_path: &Path,
     pq_enabled: bool,
-) -> anyhow::Result<()> {
+    cover: Option<Arc<crate::cover::CoverReplay>>,
+) -> Result<()> {
     let raw_h3_mtu = args.mtu.unwrap_or(MIGRATE_H3_MTU_MIN);
     if !(MIGRATE_H3_MTU_MIN..=MIGRATE_H3_MTU_MAX).contains(&raw_h3_mtu) {
         bail!(
@@ -274,7 +207,7 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
     );
     tokio::time::sleep(Duration::from_secs(super::INTER_TUNNEL_SETTLE_SECS)).await;
 
-    let wg2_local_port: u16 = rand::thread_rng().gen_range(49152..=65535);
+    let wg2_local_port: u16 = crate::util::rand_u16_range(49152, 65535);
     let wg2_local_addr = match wg2_profile.endpoint.ip() {
         IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(h2_v4), wg2_local_port),
         IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(h2_v6), wg2_local_port),
@@ -329,16 +262,6 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
     };
     let h3_local_addr = SocketAddr::new(h3_local_ip, direct_local_addr.port());
 
-    let (stack2, _runner2, udp2_opt, _tcp2) = StackBuilder::default()
-        .enable_udp(true)
-        .mtu(CHAIN_WG2_MTU)
-        .build()
-        .context("failed to build netstack-smoltcp #2 for Tunnel 2")?;
-    let (mut stack2_sink, mut stack2_stream) = stack2.split();
-    let (mut udp2_read, mut udp2_write) = udp2_opt
-        .context("netstack #2 did not return UdpSocket")?
-        .split();
-
     let (tx_quic_out, mut rx_quic_out) = mpsc::channel::<Vec<u8>>(1024);
     let (tx_quic_in, rx_quic_in) = mpsc::channel::<Vec<u8>>(1024);
     let (stop_tx, mut stop_rx) = mpsc::channel::<()>(1);
@@ -366,18 +289,7 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
                 }
                 maybe_quic = rx_quic_out.recv() => {
                     let Some(pkt) = maybe_quic else { break; };
-                    if udp2_write.send((pkt, h3_local_addr, h3_remote_addr)).await.is_err() {
-                        break;
-                    }
-                }
-                maybe_udp2 = udp2_read.next() => {
-                    let Some((payload, _src, _dst)) = maybe_udp2 else { break; };
-                    if tx_quic_in.send(payload).await.is_err() {
-                        break;
-                    }
-                }
-                maybe_ip = stack2_stream.next() => {
-                    let Some(Ok(ip_pkt)) = maybe_ip else { break; };
+                    let Ok(ip_pkt) = crate::net_raw::build_udp_packet(h3_local_addr, h3_remote_addr, &pkt) else { continue; };
                     match wg2_tunn.encapsulate(&ip_pkt, &mut wg2_encap) {
                         TunnResult::WriteToNetwork(out) => {
                             if h2_transport.udp_write.send((out.to_vec(), wg2_local_addr, wg2_endpoint)).await.is_err() {
@@ -390,12 +302,14 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
                         _ => {}
                     }
                 }
-                maybe_udp1 = h2_transport.udp_read.next() => {
+                maybe_udp1 = h2_transport.udp_read.recv() => {
                     let Some((payload, _src, _dst)) = maybe_udp1 else { break; };
                     match wg2_tunn.decapsulate(None, &payload, &mut wg2_decap) {
                         TunnResult::WriteToTunnelV4(ip_pkt, _) | TunnResult::WriteToTunnelV6(ip_pkt, _) => {
-                            if stack2_sink.send(ip_pkt.to_vec()).await.is_err() {
-                                break;
+                            if let Some(parsed) = crate::net_raw::parse_udp_packet(ip_pkt) {
+                                if tx_quic_in.send(parsed.payload.to_vec()).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                         TunnResult::WriteToNetwork(reply) => {
@@ -419,171 +333,174 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
         h2_transport.close();
     });
 
-    let use_direct = Arc::new(AtomicBool::new(false));
-    let rx_waker = Arc::new(Mutex::new(None));
-    let direct_rx_seen = Arc::new(AtomicBool::new(false));
-    let direct_rx_notify = Arc::new(Notify::new());
-
-    let socket = tokio_quiche::socket::Socket {
-        send: SwitchableTx {
-            tx_tunnel2: tx_quic_out,
-            direct_udp: Arc::clone(&direct_udp),
-            use_direct: Arc::clone(&use_direct),
-            direct_tx_count: Arc::new(AtomicUsize::new(0)),
-        },
-        recv: SwitchableRx {
-            rx_tunnel2: rx_quic_in,
-            direct_udp,
-            use_direct: Arc::clone(&use_direct),
-            rx_waker: Arc::clone(&rx_waker),
-            direct_rx_seen: Arc::clone(&direct_rx_seen),
-            direct_rx_notify: Arc::clone(&direct_rx_notify),
-            peer_addr: h3_remote_addr,
-        },
-        local_addr: direct_local_addr,
+    let mut relay = SwitchableRelay {
+        use_direct: false,
+        tx_tunnel2: tx_quic_out,
+        rx_tunnel2: rx_quic_in,
+        direct_udp: Arc::clone(&direct_udp),
+        direct_tx_count: 0,
+        direct_rx_seen: false,
+        tunnel2_local_addr: h3_local_addr,
         peer_addr: h3_remote_addr,
-        capabilities: Default::default(),
     };
 
-    let cert_path = quic_tls
-        .cert_pem_file
-        .path()
-        .to_str()
-        .context("temporary certificate path is not valid UTF-8")?;
-    let key_path = quic_tls
-        .key_pem_file
-        .path()
-        .to_str()
-        .context("temporary private key path is not valid UTF-8")?;
+    let mut quic_params = masque_h3::build_quiche_config(&quic_tls, raw_h3_mtu, pq_enabled)?;
+    let scid = masque_h3::random_scid();
+    let mut conn = quiche::connect(
+        Some(sni),
+        &scid,
+        h3_local_addr,
+        h3_remote_addr,
+        &mut quic_params,
+    )
+    .map_err(|err| anyhow!("quiche::connect failed: {err}"))?;
 
-    let udp_payload_size = (raw_h3_mtu as usize).saturating_add(70).max(1350);
-    let mut quic_settings = tokio_quiche::settings::QuicSettings::default();
-    quic_settings.enable_dgram = true;
-    quic_settings.dgram_recv_max_queue_len = 512;
-    quic_settings.dgram_send_max_queue_len = 512;
-    quic_settings.max_send_udp_payload_size = udp_payload_size;
-    quic_settings.max_recv_udp_payload_size = udp_payload_size;
-    quic_settings.initial_congestion_window_packets = 32;
-    quic_settings.enable_relaxed_loss_threshold = true;
-    quic_settings.disable_active_migration = false;
-    quic_settings.max_idle_timeout = Some(Duration::from_secs(60));
-    quic_settings.discover_path_mtu = false;
-    quic_settings.grease = false;
-
-    let tls_paths = tokio_quiche::settings::TlsCertificatePaths {
-        cert: cert_path,
-        private_key: key_path,
-        kind: tokio_quiche::settings::CertificateKind::X509,
-    };
-    let hooks = tokio_quiche::settings::Hooks {
-        connection_hook: Some(Arc::new(LabH3TlsHook { pq_enabled })),
-    };
-    let params =
-        tokio_quiche::settings::ConnectionParams::new_client(quic_settings, Some(tls_paths), hooks);
-
-    let (driver, mut controller) = tokio_quiche::http3::driver::ClientH3Driver::new(
-        tokio_quiche::http3::settings::Http3Settings::default(),
-    );
+    let mut out_buf = vec![0u8; MAX_UDP_PACKET_SIZE];
+    let mut recv_buf = vec![0u8; MAX_UDP_PACKET_SIZE];
+    let mut dgram_buf = vec![0u8; MAX_UDP_PACKET_SIZE];
+    let mut body_buf = vec![0u8; 4096];
 
     println!(
         "[H3-MIGRATE-LAB][H3] Handshaking QUIC/H3 through Tunnel 2 -> H2 ({} -> {}) ...",
         h3_local_addr, h3_remote_addr
     );
-    let _conn = tokio_quiche::quic::connect_with_config(socket, Some(sni), &params, driver)
-        .await
-        .map_err(|err| anyhow!("H3 connect_with_config over Tunnel 2 failed: {err}"))?;
+    flush_quic_relay(&mut conn, &mut relay, &mut out_buf).await?;
+    while !conn.is_established() {
+        if conn.is_closed() {
+            bail!(
+                "QUIC connection closed during handshake (local={:?}, peer={:?})",
+                conn.local_error(),
+                conn.peer_error()
+            );
+        }
+        let timeout = conn.timeout().unwrap_or(Duration::from_millis(250));
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("\n[SHUTDOWN] Ctrl+C received during handshake.");
+                return Ok(());
+            }
+            res = relay.recv_pkt(&mut recv_buf) => {
+                let n = res?;
+                let recv_info = quiche::RecvInfo {
+                    from: h3_remote_addr,
+                    to: relay.local_addr(),
+                };
+                match conn.recv(&mut recv_buf[..n], recv_info) {
+                    Ok(_) | Err(quiche::Error::Done) => {}
+                    Err(err) => bail!("quiche recv during handshake failed: {err}"),
+                }
+            }
+            _ = tokio::time::sleep(timeout) => {
+                conn.on_timeout();
+            }
+        }
+        flush_quic_relay(&mut conn, &mut relay, &mut out_buf).await?;
+    }
 
-    controller
-        .request_sender()
-        .send(tokio_quiche::http3::driver::NewClientRequest {
-            request_id: 0,
-            headers: vec![
-                tokio_quiche::quiche::h3::Header::new(b":method", b"CONNECT"),
-                tokio_quiche::quiche::h3::Header::new(b":protocol", b"cf-connect-ip"),
-                tokio_quiche::quiche::h3::Header::new(b":scheme", b"http"),
-                tokio_quiche::quiche::h3::Header::new(b":authority", authority.as_bytes()),
-                tokio_quiche::quiche::h3::Header::new(b":path", b"/"),
-                tokio_quiche::quiche::h3::Header::new(b"capsule-protocol", b"?1"),
-                tokio_quiche::quiche::h3::Header::new(
-                    b"pq-enabled",
-                    if pq_enabled { b"true" } else { b"false" },
-                ),
-                tokio_quiche::quiche::h3::Header::new(b"user-agent", b""),
-            ],
-            body_writer: None,
-        })
+    let h3_config = masque_h3::build_h3_config()?;
+    let mut h3_conn = quiche::h3::Connection::with_transport(&mut conn, &h3_config)
+        .map_err(|err| anyhow!("quiche::h3::Connection::with_transport failed: {err}"))?;
+    let headers = masque_h3::connect_ip_headers(authority, pq_enabled);
+    let connect_stream_id = h3_conn
+        .send_request(&mut conn, &headers, false)
         .map_err(|err| anyhow!("failed to send CONNECT-IP request: {err}"))?;
+    let connect_flow_id = connect_stream_id / 4;
+    flush_quic_relay(&mut conn, &mut relay, &mut out_buf).await?;
 
-    let mut connect_stream_id: Option<u64> = None;
+    let (tx_to_quic, mut rx_from_tun) = mpsc::channel::<Vec<u8>>(1024);
+    let mut tx_to_tun: Option<mpsc::Sender<Vec<u8>>> = None;
+
     let mut phase = MigratePhase::Idle;
     let mut ping_seq: u16 = 1;
     let mut phase_tick = tokio::time::interval(Duration::from_millis(PHASE_PING_INTERVAL_MS));
     phase_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut prewarm_task: Option<tokio::task::JoinHandle<Result<()>>> = None;
     let mut _route_guard: Option<route::RouteGuard> = None;
     let mut _tun_keep: Option<Arc<tun_rs::AsyncDevice>> = None;
 
     loop {
+        if conn.is_closed() {
+            println!(
+                "[H3-MIGRATE-LAB] QUIC connection closed (local={:?}, peer={:?}).",
+                conn.local_error(),
+                conn.peer_error()
+            );
+            break;
+        }
+        let sleep_dur = conn.timeout().unwrap_or(Duration::from_secs(30));
+
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 println!("\n[SHUTDOWN] Ctrl+C received, cleaning up routes and exiting...");
+                let _ = conn.close(true, 0x00, b"shutdown");
+                let _ = flush_quic_relay(&mut conn, &mut relay, &mut out_buf).await;
                 break;
             }
             _ = phase_tick.tick(), if phase.is_ticking() => {
                 let now = tokio::time::Instant::now();
                 let current = std::mem::replace(&mut phase, MigratePhase::Idle);
                 phase = match current {
-                    MigratePhase::Phase1WaitInitial { flow, until } => {
+                    MigratePhase::Phase1WaitInitial { flow_id, until } => {
                         if now >= until {
                             println!(
                                 "[H3-MIGRATE-LAB][PHASE 1] Sending {PHASE1_PING_COUNT} pings (1s interval) on 3-tunnel chain ..."
                             );
+                            if let Some(replay) = cover.clone() {
+                                let prewarm_udp = Arc::clone(&direct_udp);
+                                prewarm_task = Some(tokio::spawn(async move {
+                                    crate::cover::send_lead_in(
+                                        &prewarm_udp,
+                                        &replay,
+                                        "H3-MIGRATE-LAB",
+                                    )
+                                    .await
+                                }));
+                            }
                             MigratePhase::Phase1Pinging {
-                                flow,
+                                flow_id,
                                 remaining: PHASE1_PING_COUNT,
                             }
                         } else {
-                            MigratePhase::Phase1WaitInitial { flow, until }
+                            MigratePhase::Phase1WaitInitial { flow_id, until }
                         }
                     }
-                    MigratePhase::Phase1Pinging { flow, remaining } => {
+                    MigratePhase::Phase1Pinging { flow_id, remaining } => {
                         if remaining > 0 {
-                            if let Some(sender) = flow.send.get_ref() {
-                                let _ = send_probe_ping(sender, flow.flow_id, src_ip, PING_TARGET, ping_seq);
-                                ping_seq = ping_seq.wrapping_add(1);
-                            }
+                            let _ = send_probe_ping(&tx_to_quic, flow_id, src_ip, PING_TARGET, ping_seq);
+                            ping_seq = ping_seq.wrapping_add(1);
                             MigratePhase::Phase1Pinging {
-                                flow,
+                                flow_id,
                                 remaining: remaining - 1,
                             }
                         } else {
+                            if let Some(task) = prewarm_task.take() {
+                                task.await.context("direct UDP pre-warm task panicked")??;
+                            }
                             println!(
                                 "[H3-MIGRATE-LAB][PHASE 2] Switching relay to pre-bound direct UDP ({} -> {}); closing H2 & WG2. Sending {PHASE2_PING_COUNT} direct pings (1s interval, no TUN/routes yet) ...",
                                 direct_local_addr, h3_remote_addr
                             );
-                            use_direct.store(true, Ordering::Release);
-                            if let Some(w) = rx_waker.lock().unwrap().take() {
-                                w.wake();
-                            }
+                            relay.use_direct = true;
                             let _ = stop_tx.send(()).await;
                             wg2_bridge_task.abort();
+                            let _ = send_probe_ping(&tx_to_quic, flow_id, src_ip, PING_TARGET, ping_seq);
+                            ping_seq = ping_seq.wrapping_add(1);
                             MigratePhase::Phase2DirectPinging {
-                                flow,
-                                remaining: PHASE2_PING_COUNT,
+                                flow_id,
+                                remaining: PHASE2_PING_COUNT.saturating_sub(1),
                             }
                         }
                     }
-                    MigratePhase::Phase2DirectPinging { flow, remaining } => {
+                    MigratePhase::Phase2DirectPinging { flow_id, remaining } => {
                         if remaining > 0 {
-                            if let Some(sender) = flow.send.get_ref() {
-                                let _ = send_probe_ping(sender, flow.flow_id, src_ip, PING_TARGET, ping_seq);
-                                ping_seq = ping_seq.wrapping_add(1);
-                            }
+                            let _ = send_probe_ping(&tx_to_quic, flow_id, src_ip, PING_TARGET, ping_seq);
+                            ping_seq = ping_seq.wrapping_add(1);
                             MigratePhase::Phase2DirectPinging {
-                                flow,
+                                flow_id,
                                 remaining: remaining - 1,
                             }
                         } else {
-                            if !direct_rx_seen.load(Ordering::SeqCst) {
+                            if !relay.direct_rx_seen {
                                 bail!(
                                     "no QUIC response received on direct UDP socket during Phase 2 ({PHASE2_PING_COUNT} pings)"
                                 );
@@ -596,19 +513,20 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
                                 Some(quic_cfg.ipv6.as_str()),
                                 raw_h3_mtu,
                             )?);
+                            let (tun_rx_tx, tun_rx_rx) = mpsc::channel::<Vec<u8>>(1024);
+                            tx_to_tun = Some(tun_rx_tx);
+
                             let tun_tx = Arc::clone(&tun);
-                            let dgram_send_tx = flow.send.clone();
-                            let flow_id = flow.flow_id;
+                            let dgram_send_tx = tx_to_quic.clone();
                             tokio::spawn(async move {
                                 run_h3_tx(tun_tx, dgram_send_tx, flow_id, raw_h3_mtu).await;
                             });
                             let tun_rx = Arc::clone(&tun);
-                            let dgram_recv = flow.recv;
                             tokio::spawn(async move {
-                                run_h3_rx(tun_rx, dgram_recv).await;
+                                run_h3_rx(tun_rx, tun_rx_rx).await;
                             });
                             _tun_keep = Some(tun);
-                            spawn_keepalive_task(flow.send, flow.flow_id, src_ip, PING_TARGET);
+                            spawn_keepalive_task(tx_to_quic.clone(), flow_id, src_ip, PING_TARGET);
                             MigratePhase::Phase3WaitRoutes {
                                 until: now + Duration::from_secs(PHASE3_ROUTE_DELAY_SECS),
                             }
@@ -634,62 +552,121 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
                     other => other,
                 };
             }
-            maybe_event = controller.event_receiver_mut().recv() => {
-                let Some(event) = maybe_event else {
-                    break;
+            res = relay.recv_pkt(&mut recv_buf) => {
+                let n = res?;
+                let recv_info = quiche::RecvInfo {
+                    from: h3_remote_addr,
+                    to: relay.local_addr(),
                 };
-                match event {
-                    tokio_quiche::http3::driver::ClientH3Event::NewOutboundRequest {
-                        stream_id,
-                        request_id,
-                    } => {
-                        if request_id == 0 {
-                            connect_stream_id = Some(stream_id);
-                        }
+                match conn.recv(&mut recv_buf[..n], recv_info) {
+                    Ok(_) | Err(quiche::Error::Done) => {}
+                    Err(err) => {
+                        eprintln!("[H3-MIGRATE-LAB] quiche recv error: {err}");
+                        break;
                     }
-                    tokio_quiche::http3::driver::ClientH3Event::Core(
-                        tokio_quiche::http3::driver::H3Event::IncomingHeaders(inc)
-                    ) => {
-                        println!("[H3-MIGRATE-LAB] Stream {} headers: {:?}", inc.stream_id, inc.headers);
-                        if Some(inc.stream_id) != connect_stream_id {
-                            continue;
-                        }
-                        let is_2xx = inc.headers.iter().any(|h| {
-                            tokio_quiche::quiche::h3::NameValue::name(h) == b":status"
-                                && tokio_quiche::quiche::h3::NameValue::value(h).starts_with(b"2")
-                        });
-                        if !is_2xx {
-                            bail!("CONNECT-IP rejected on stream {}: {:?}", inc.stream_id, inc.headers);
-                        }
-                        let flow = inc
-                            .dgram_flow
-                            .context("CONNECT-IP response did not include dgram_flow")?;
+                }
 
-                        if let Some(sender) = flow.send.get_ref() {
-                            let _ = send_probe_ping(sender, flow.flow_id, src_ip, PING_TARGET, ping_seq);
-                            ping_seq = ping_seq.wrapping_add(1);
+                loop {
+                    match h3_conn.poll(&mut conn) {
+                        Ok((stream_id, quiche::h3::Event::Headers { list, .. })) => {
+                            let formatted: Vec<String> = list
+                                .iter()
+                                .map(|h| {
+                                    format!(
+                                        "{}: {}",
+                                        String::from_utf8_lossy(h.name()),
+                                        String::from_utf8_lossy(h.value())
+                                    )
+                                })
+                                .collect();
+                            println!("[H3-MIGRATE-LAB] Stream {stream_id} headers: {formatted:?}");
+                            if stream_id != connect_stream_id {
+                                continue;
+                            }
+                            let is_2xx = list
+                                .iter()
+                                .any(|h| h.name() == b":status" && h.value().starts_with(b"2"));
+                            if !is_2xx {
+                                bail!("CONNECT-IP rejected on stream {stream_id}: {formatted:?}");
+                            }
+                            if matches!(phase, MigratePhase::Idle) {
+                                let _ = send_probe_ping(
+                                    &tx_to_quic,
+                                    connect_flow_id,
+                                    src_ip,
+                                    PING_TARGET,
+                                    ping_seq,
+                                );
+                                ping_seq = ping_seq.wrapping_add(1);
+                                println!(
+                                    "[H3-MIGRATE-LAB][PHASE 1] 200 OK + DatagramFlowInfo received! Settling {PHASE1_INITIAL_WAIT_MS}ms on 3-tunnel chain before {PHASE1_PING_COUNT} pings (no TUN/routes yet) ..."
+                                );
+                                phase = MigratePhase::Phase1WaitInitial {
+                                    flow_id: connect_flow_id,
+                                    until: tokio::time::Instant::now()
+                                        + Duration::from_millis(PHASE1_INITIAL_WAIT_MS),
+                                };
+                            }
                         }
-                        println!(
-                            "[H3-MIGRATE-LAB][PHASE 1] 200 OK + DatagramFlowInfo received! Settling {PHASE1_INITIAL_WAIT_MS}ms on 3-tunnel chain before {PHASE1_PING_COUNT} pings (no TUN/routes yet) ..."
-                        );
-                        phase = MigratePhase::Phase1WaitInitial {
-                            flow,
-                            until: tokio::time::Instant::now()
-                                + Duration::from_millis(PHASE1_INITIAL_WAIT_MS),
-                        };
-                    }
-                    tokio_quiche::http3::driver::ClientH3Event::Core(
-                        tokio_quiche::http3::driver::H3Event::BodyBytesReceived { stream_id, fin, .. }
-                    ) => {
-                        if fin && Some(stream_id) == connect_stream_id {
-                            println!("[H3-MIGRATE-LAB] Control stream closed by server.");
+                        Ok((stream_id, quiche::h3::Event::Data)) => {
+                            while let Ok(read) = h3_conn.recv_body(&mut conn, stream_id, &mut body_buf) {
+                                if read == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok((stream_id, quiche::h3::Event::Finished)) => {
+                            if stream_id == connect_stream_id {
+                                println!("[H3-MIGRATE-LAB] Control stream closed by server.");
+                                drop(_route_guard);
+                                drop(_tun_keep);
+                                return Ok(());
+                            }
+                        }
+                        Ok((stream_id, quiche::h3::Event::Reset(err))) => {
+                            if stream_id == connect_stream_id {
+                                bail!("MASQUE control stream {stream_id} reset by server ({err})");
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(quiche::h3::Error::Done) => break,
+                        Err(err) => {
+                            eprintln!("[H3-MIGRATE-LAB] h3_conn.poll error: {err}");
                             break;
                         }
                     }
-                    other => {
-                        println!("[H3-MIGRATE-LAB][EVENT] {other:?}");
+                }
+
+                while let Ok(len) = conn.dgram_recv(&mut dgram_buf) {
+                    if let Some((_fid, ip_pkt)) = datagram::unwrap_h3_dgram(&dgram_buf[..len]) {
+                        if let Some(ref sender) = tx_to_tun {
+                            let _ = sender.try_send(ip_pkt.to_vec());
+                        }
                     }
                 }
+
+                flush_quic_relay(&mut conn, &mut relay, &mut out_buf).await?;
+            }
+            maybe_dgram = rx_from_tun.recv() => {
+                let Some(first) = maybe_dgram else {
+                    break;
+                };
+                let _ = conn.dgram_send(&first);
+                for _ in 0..32 {
+                    match rx_from_tun.try_recv() {
+                        Ok(more) => {
+                            if conn.dgram_send(&more).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                flush_quic_relay(&mut conn, &mut relay, &mut out_buf).await?;
+            }
+            _ = tokio::time::sleep(sleep_dur) => {
+                conn.on_timeout();
+                flush_quic_relay(&mut conn, &mut relay, &mut out_buf).await?;
             }
         }
     }
@@ -701,8 +678,8 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
 
 pub(super) async fn run_h3_tx(
     tun: Arc<tun_rs::AsyncDevice>,
-    dgram_send: tokio_quiche::http3::driver::OutboundFrameSender,
-    flow_id: tokio_quiche::http3::driver::DgramFlowId,
+    dgram_send: mpsc::Sender<Vec<u8>>,
+    flow_id: u64,
     mtu: u16,
 ) {
     let mut tun_buf = vec![0u8; 2048];
@@ -717,14 +694,8 @@ pub(super) async fn run_h3_tx(
                     }
                     continue;
                 }
-                let Some(sender) = dgram_send.get_ref() else {
-                    break;
-                };
-                let frame = tokio_quiche::http3::driver::OutboundFrame::Datagram(
-                    datagram::wrap_context_only(ip_pkt).into(),
-                    flow_id,
-                );
-                if sender.send(frame).await.is_err() {
+                let framed = datagram::wrap_h3_dgram(flow_id, ip_pkt);
+                if dgram_send.send(framed).await.is_err() {
                     break;
                 }
             }
@@ -737,29 +708,21 @@ pub(super) async fn run_h3_tx(
     }
 }
 
-pub(super) async fn run_h3_rx(
-    tun: Arc<tun_rs::AsyncDevice>,
-    mut dgram_recv: mpsc::Receiver<tokio_quiche::http3::driver::InboundFrame>,
-) {
+pub(super) async fn run_h3_rx(tun: Arc<tun_rs::AsyncDevice>, mut dgram_recv: mpsc::Receiver<Vec<u8>>) {
     let mut rx_count = 0u64;
-    while let Some(frame) = dgram_recv.recv().await {
-        let tokio_quiche::http3::driver::InboundFrame::Datagram(buf) = frame else {
-            continue;
-        };
-        if let Some(ip_pkt) = datagram::unwrap_context_only(buf.as_slice()) {
-            rx_count += 1;
-            if rx_count <= 5 {
-                println!("[H3-MIGRATE-LAB][RX->TUN] packet #{rx_count} ({}B)", ip_pkt.len());
-            }
-            let _ = tun.send(ip_pkt).await;
+    while let Some(ip_pkt) = dgram_recv.recv().await {
+        rx_count += 1;
+        if rx_count <= 5 {
+            println!("[H3-MIGRATE-LAB][RX->TUN] packet #{rx_count} ({}B)", ip_pkt.len());
         }
+        let _ = tun.send(&ip_pkt).await;
     }
     println!("[H3-MIGRATE-LAB][BRIDGE] H3 RX flow closed (total={rx_count})");
 }
 
 pub(super) fn spawn_keepalive_task(
-    dgram_send: tokio_quiche::http3::driver::OutboundFrameSender,
-    flow_id: tokio_quiche::http3::driver::DgramFlowId,
+    dgram_send: mpsc::Sender<Vec<u8>>,
+    flow_id: u64,
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
 ) {
@@ -768,12 +731,12 @@ pub(super) fn spawn_keepalive_task(
         let mut seq: u16 = 2;
         loop {
             interval.tick().await;
-            let Some(sender) = dgram_send.get_ref() else {
-                break;
-            };
-            match send_probe_ping(sender, flow_id, src_ip, dst_ip, seq) {
+            match send_probe_ping(&dgram_send, flow_id, src_ip, dst_ip, seq) {
                 Ok(len) => println!("[H3-MIGRATE-LAB][PING] seq={seq} ({len}B)"),
-                Err(err) => println!("[H3-MIGRATE-LAB][PING] err={err}"),
+                Err(err) => {
+                    println!("[H3-MIGRATE-LAB][PING] err={err}");
+                    break;
+                }
             }
             seq = seq.wrapping_add(1);
         }
@@ -781,27 +744,571 @@ pub(super) fn spawn_keepalive_task(
 }
 
 pub(super) fn send_probe_ping(
-    sender: &mpsc::Sender<tokio_quiche::http3::driver::OutboundFrame>,
-    flow_id: tokio_quiche::http3::driver::DgramFlowId,
+    sender: &mpsc::Sender<Vec<u8>>,
+    flow_id: u64,
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
     seq: u16,
-) -> anyhow::Result<usize> {
-    const PAYLOAD: &[u8] = b"warp-lite-ping";
-    let builder = PacketBuilder::ipv4(src_ip.octets(), dst_ip.octets(), 64)
-        .icmpv4_echo_request(0x1234, seq);
-    let mut icmp_pkt = Vec::with_capacity(builder.size(PAYLOAD.len()));
-    builder
-        .write(&mut icmp_pkt, PAYLOAD)
-        .context("failed to build ICMP echo request")?;
+) -> Result<usize> {
+    let mut icmp_pkt =
+        crate::net_raw::build_icmpv4_echo(src_ip, dst_ip, 0x1234, seq, b"warp-lite-ping");
     packet::prepare_outgoing(&mut icmp_pkt)
         .map_err(|err| anyhow!("prepare_outgoing failed: {err}"))?;
     let len = icmp_pkt.len();
-    let dgram_buf = datagram::wrap_context_only(&icmp_pkt).into();
+    let dgram_buf = datagram::wrap_h3_dgram(flow_id, &icmp_pkt);
     sender
-        .try_send(tokio_quiche::http3::driver::OutboundFrame::Datagram(
-            dgram_buf, flow_id,
-        ))
+        .try_send(dgram_buf)
         .map_err(|err| anyhow!("failed to send datagram: {err}"))?;
     Ok(len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_switchable_relay_nat_rebinding_simulation() {
+        let (tx_t2_out, mut rx_t2_srv) = mpsc::channel::<Vec<u8>>(16);
+        let (tx_t2_srv, rx_t2_in) = mpsc::channel::<Vec<u8>>(16);
+        let direct_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let direct_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = direct_srv.local_addr().unwrap();
+        direct_udp.connect(peer_addr).await.unwrap();
+
+        let t2_local: SocketAddr = "10.0.0.2:50000".parse().unwrap();
+        let mut relay = SwitchableRelay {
+            use_direct: false,
+            tx_tunnel2: tx_t2_out,
+            rx_tunnel2: rx_t2_in,
+            direct_udp: Arc::clone(&direct_udp),
+            direct_tx_count: 0,
+            direct_rx_seen: false,
+            tunnel2_local_addr: t2_local,
+            peer_addr,
+        };
+
+        // Phase 1: send/recv via Tunnel 2 channel
+        relay.send_pkt(b"via-t2").await.unwrap();
+        assert_eq!(rx_t2_srv.recv().await.unwrap(), b"via-t2");
+        tx_t2_srv.send(b"ack-t2".to_vec()).await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = relay.recv_pkt(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ack-t2");
+        assert!(!relay.direct_rx_seen);
+        assert_eq!(relay.local_addr(), t2_local);
+
+        // Phase 2: switch to direct UDP (simulating NAT rebinding); local_addr() must stay t2_local
+        relay.use_direct = true;
+        assert_eq!(relay.local_addr(), t2_local);
+        relay.send_pkt(b"via-direct").await.unwrap();
+        let (sn, from) = direct_srv.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..sn], b"via-direct");
+
+        direct_srv.send_to(b"ack-direct", from).await.unwrap();
+        let dn = relay.recv_pkt(&mut buf).await.unwrap();
+        assert_eq!(&buf[..dn], b"ack-direct");
+        assert!(relay.direct_rx_seen);
+        assert_eq!(relay.direct_tx_count, 1);
+    }
+
+    #[tokio::test]
+    async fn local_quiche_full_migration_with_switchable_relay() {
+        let group = boring::ec::EcGroup::from_curve_name(boring::nid::Nid::X9_62_PRIME256V1).unwrap();
+        let ec = boring::ec::EcKey::generate(&group).unwrap();
+        let pkey = boring::pkey::PKey::from_ec_key(ec).unwrap();
+        let mut x509b = boring::x509::X509Builder::new().unwrap();
+        x509b.set_version(2).unwrap();
+        x509b.set_pubkey(&pkey).unwrap();
+        let nb = boring::asn1::Asn1Time::days_from_now(0).unwrap();
+        let na = boring::asn1::Asn1Time::days_from_now(1).unwrap();
+        x509b.set_not_before(&nb).unwrap();
+        x509b.set_not_after(&na).unwrap();
+        x509b.sign(&pkey, boring::hash::MessageDigest::sha256()).unwrap();
+        let cert = x509b.build();
+        let tls_mat = tls::TlsMaterial {
+            cert_der: cert.to_der().unwrap(),
+            key_der: pkey.private_key_to_der_pkcs8().unwrap(),
+            cert_pem: cert.to_pem().unwrap(),
+            key_pem: pkey.private_key_to_pem_pkcs8().unwrap(),
+            endpoint_pub_key_spki_der: pkey.public_key_to_der().unwrap(),
+        };
+
+        let (tx_t2_out, mut rx_t2_srv) = mpsc::channel::<Vec<u8>>(64);
+        let (tx_t2_srv, rx_t2_in) = mpsc::channel::<Vec<u8>>(64);
+        let direct_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_udp.local_addr().unwrap();
+        direct_udp.connect(srv_addr).await.unwrap();
+
+        let t2_local: SocketAddr = "10.0.0.2:55555".parse().unwrap();
+        let mut relay = SwitchableRelay {
+            use_direct: false,
+            tx_tunnel2: tx_t2_out,
+            rx_tunnel2: rx_t2_in,
+            direct_udp: Arc::clone(&direct_udp),
+            direct_tx_count: 0,
+            direct_rx_seen: false,
+            tunnel2_local_addr: t2_local,
+            peer_addr: srv_addr,
+        };
+
+        let mut cli_cfg = masque_h3::build_quiche_config(&tls_mat, 1280, true).unwrap();
+        let mut srv_cfg = masque_h3::build_quiche_config(&tls_mat, 1280, true).unwrap();
+        let scid = masque_h3::random_scid();
+        let mut cli_conn =
+            quiche::connect(Some("speed.cloudflare.com"), &scid, t2_local, srv_addr, &mut cli_cfg).unwrap();
+
+        let mut srv_conn: Option<quiche::Connection> = None;
+        let mut srv_h3: Option<quiche::h3::Connection> = None;
+        let mut cli_h3: Option<quiche::h3::Connection> = None;
+        let mut connect_sid: Option<u64> = None;
+        let mut cli_got_200 = false;
+        let mut phase1_echoes = 0usize;
+        let mut phase2_echoes = 0usize;
+        let mut switched = false;
+
+        let mut out = vec![0u8; MAX_UDP_PACKET_SIZE];
+        let mut buf = vec![0u8; MAX_UDP_PACKET_SIZE];
+        let mut dgram_buf = vec![0u8; MAX_UDP_PACKET_SIZE];
+        let sample_ip = vec![0x45u8; 64];
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while phase2_echoes < 10 && tokio::time::Instant::now() < deadline {
+            flush_quic_relay(&mut cli_conn, &mut relay, &mut out).await.unwrap();
+
+            // Server receives from Tunnel 2 OR direct UDP
+            while let Ok(pkt) = rx_t2_srv.try_recv() {
+                if srv_conn.is_none() {
+                    let s_scid = masque_h3::random_scid();
+                    srv_conn = Some(quiche::accept(&s_scid, None, srv_addr, t2_local, &mut srv_cfg).unwrap());
+                }
+                if let Some(sc) = srv_conn.as_mut() {
+                    let _ = sc.recv(&mut pkt.clone(), quiche::RecvInfo { from: t2_local, to: srv_addr });
+                }
+            }
+            while let Ok((n, from)) = tokio::time::timeout(Duration::from_millis(2), srv_udp.recv_from(&mut buf))
+                .await
+                .unwrap_or(Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "")))
+            {
+                if let Some(sc) = srv_conn.as_mut() {
+                    let _ = sc.recv(&mut buf[..n], quiche::RecvInfo { from, to: srv_addr });
+                }
+            }
+
+            if let Some(sc) = srv_conn.as_mut() {
+                if sc.is_established() && srv_h3.is_none() {
+                    srv_h3 = Some(quiche::h3::Connection::with_transport(sc, &masque_h3::build_h3_config().unwrap()).unwrap());
+                }
+                if let Some(sh3) = srv_h3.as_mut() {
+                    while let Ok((sid, ev)) = sh3.poll(sc) {
+                        if let quiche::h3::Event::Headers { .. } = ev {
+                            let resp = vec![quiche::h3::Header::new(b":status", b"200")];
+                            sh3.send_response(sc, sid, &resp, false).unwrap();
+                        }
+                    }
+                }
+                while let Ok(len) = sc.dgram_recv(&mut dgram_buf) {
+                    if let Some((fid, ip)) = datagram::unwrap_h3_dgram(&dgram_buf[..len]) {
+                        let _ = sc.dgram_send(&datagram::wrap_h3_dgram(fid, ip));
+                    }
+                }
+                while let Ok((w, si)) = sc.send(&mut out) {
+                    if si.to == t2_local {
+                        let _ = tx_t2_srv.try_send(out[..w].to_vec());
+                    } else {
+                        let _ = srv_udp.send_to(&out[..w], si.to).await;
+                    }
+                }
+            }
+
+            if let Ok(n) = tokio::time::timeout(Duration::from_millis(3), relay.recv_pkt(&mut buf)).await.unwrap_or(Ok(0)) {
+                if n > 0 {
+                    let _ = cli_conn.recv(&mut buf[..n], quiche::RecvInfo { from: srv_addr, to: relay.local_addr() });
+                }
+            }
+
+            if cli_conn.is_established() && cli_h3.is_none() {
+                let mut ch3 = quiche::h3::Connection::with_transport(&mut cli_conn, &masque_h3::build_h3_config().unwrap()).unwrap();
+                connect_sid = Some(ch3.send_request(&mut cli_conn, &masque_h3::connect_ip_headers("cloudflareaccess.com", true), false).unwrap());
+                cli_h3 = Some(ch3);
+            }
+            if let Some(ch3) = cli_h3.as_mut() {
+                while let Ok((sid, ev)) = ch3.poll(&mut cli_conn) {
+                    if Some(sid) == connect_sid {
+                        if let quiche::h3::Event::Headers { list, .. } = ev {
+                            if list.iter().any(|h| h.name() == b":status" && h.value() == b"200") {
+                                cli_got_200 = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if cli_got_200 {
+                let flow_id = connect_sid.unwrap() / 4;
+                let _ = cli_conn.dgram_send(&datagram::wrap_h3_dgram(flow_id, &sample_ip));
+            }
+            while let Ok(len) = cli_conn.dgram_recv(&mut dgram_buf) {
+                if datagram::unwrap_h3_dgram(&dgram_buf[..len]).is_some() {
+                    if switched {
+                        phase2_echoes += 1;
+                    } else {
+                        phase1_echoes += 1;
+                    }
+                }
+            }
+            if !switched && phase1_echoes >= 5 {
+                relay.use_direct = true;
+                switched = true;
+            }
+        }
+        assert!(switched, "never switched to direct");
+        assert!(relay.direct_rx_seen, "direct_rx_seen remained false");
+        assert!(phase2_echoes >= 10, "expected >=10 post-migration echoes, got {phase2_echoes}");
+    }
+
+    #[tokio::test]
+    async fn local_quiche_migration_under_loss_and_abrupt_t2_close() {
+        let group = boring::ec::EcGroup::from_curve_name(boring::nid::Nid::X9_62_PRIME256V1).unwrap();
+        let ec = boring::ec::EcKey::generate(&group).unwrap();
+        let pkey = boring::pkey::PKey::from_ec_key(ec).unwrap();
+        let mut x509b = boring::x509::X509Builder::new().unwrap();
+        x509b.set_version(2).unwrap();
+        x509b.set_pubkey(&pkey).unwrap();
+        let nb = boring::asn1::Asn1Time::days_from_now(0).unwrap();
+        let na = boring::asn1::Asn1Time::days_from_now(1).unwrap();
+        x509b.set_not_before(&nb).unwrap();
+        x509b.set_not_after(&na).unwrap();
+        x509b.sign(&pkey, boring::hash::MessageDigest::sha256()).unwrap();
+        let cert = x509b.build();
+        let tls_mat = tls::TlsMaterial {
+            cert_der: cert.to_der().unwrap(),
+            key_der: pkey.private_key_to_der_pkcs8().unwrap(),
+            cert_pem: cert.to_pem().unwrap(),
+            key_pem: pkey.private_key_to_pem_pkcs8().unwrap(),
+            endpoint_pub_key_spki_der: pkey.public_key_to_der().unwrap(),
+        };
+
+        let (tx_t2_out, rx_t2_srv) = mpsc::channel::<Vec<u8>>(64);
+        let (tx_t2_srv, rx_t2_in) = mpsc::channel::<Vec<u8>>(64);
+        let mut rx_t2_srv_opt = Some(rx_t2_srv);
+        let mut tx_t2_srv_opt = Some(tx_t2_srv);
+        let direct_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_udp.local_addr().unwrap();
+        direct_udp.connect(srv_addr).await.unwrap();
+
+        let t2_local: SocketAddr = "10.0.0.2:55556".parse().unwrap();
+        let mut relay = SwitchableRelay {
+            use_direct: false,
+            tx_tunnel2: tx_t2_out,
+            rx_tunnel2: rx_t2_in,
+            direct_udp: Arc::clone(&direct_udp),
+            direct_tx_count: 0,
+            direct_rx_seen: false,
+            tunnel2_local_addr: t2_local,
+            peer_addr: srv_addr,
+        };
+
+        let mut cli_cfg = masque_h3::build_quiche_config(&tls_mat, 1280, true).unwrap();
+        let mut srv_cfg = masque_h3::build_quiche_config(&tls_mat, 1280, true).unwrap();
+        let scid = masque_h3::random_scid();
+        let mut cli_conn =
+            quiche::connect(Some("speed.cloudflare.com"), &scid, t2_local, srv_addr, &mut cli_cfg).unwrap();
+
+        let mut srv_conn: Option<quiche::Connection> = None;
+        let mut srv_h3: Option<quiche::h3::Connection> = None;
+        let mut cli_h3: Option<quiche::h3::Connection> = None;
+        let mut connect_sid: Option<u64> = None;
+        let mut cli_got_200 = false;
+        let mut phase1_echoes = 0usize;
+        let mut phase2_echoes = 0usize;
+        let mut switched = false;
+        let mut drop_counter = 0usize;
+
+        let mut out = vec![0u8; MAX_UDP_PACKET_SIZE];
+        let mut buf = vec![0u8; MAX_UDP_PACKET_SIZE];
+        let mut dgram_buf = vec![0u8; MAX_UDP_PACKET_SIZE];
+        let sample_ip = vec![0x45u8; 64];
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while phase2_echoes < 15 && tokio::time::Instant::now() < deadline {
+            flush_quic_relay(&mut cli_conn, &mut relay, &mut out).await.unwrap();
+
+            if let Some(rx_t2) = rx_t2_srv_opt.as_mut() {
+                while let Ok(pkt) = rx_t2.try_recv() {
+                    if srv_conn.is_none() {
+                        let s_scid = masque_h3::random_scid();
+                        srv_conn = Some(quiche::accept(&s_scid, None, srv_addr, t2_local, &mut srv_cfg).unwrap());
+                    }
+                    if let Some(sc) = srv_conn.as_mut() {
+                        let _ = sc.recv(&mut pkt.clone(), quiche::RecvInfo { from: t2_local, to: srv_addr });
+                    }
+                }
+            }
+            while let Ok((n, from)) = tokio::time::timeout(Duration::from_millis(2), srv_udp.recv_from(&mut buf))
+                .await
+                .unwrap_or(Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "")))
+            {
+                drop_counter += 1;
+                // Drop ~15% of direct packets mid-migration!
+                if drop_counter % 7 == 0 {
+                    continue;
+                }
+                if let Some(sc) = srv_conn.as_mut() {
+                    let _ = sc.recv(&mut buf[..n], quiche::RecvInfo { from, to: srv_addr });
+                }
+            }
+
+            if let Some(sc) = srv_conn.as_mut() {
+                if sc.is_established() && srv_h3.is_none() {
+                    srv_h3 = Some(quiche::h3::Connection::with_transport(sc, &masque_h3::build_h3_config().unwrap()).unwrap());
+                }
+                if let Some(sh3) = srv_h3.as_mut() {
+                    while let Ok((sid, ev)) = sh3.poll(sc) {
+                        if let quiche::h3::Event::Headers { .. } = ev {
+                            let resp = vec![quiche::h3::Header::new(b":status", b"200")];
+                            sh3.send_response(sc, sid, &resp, false).unwrap();
+                        }
+                    }
+                }
+                while let Ok(len) = sc.dgram_recv(&mut dgram_buf) {
+                    if let Some((fid, ip)) = datagram::unwrap_h3_dgram(&dgram_buf[..len]) {
+                        let _ = sc.dgram_send(&datagram::wrap_h3_dgram(fid, ip));
+                    }
+                }
+                while let Ok((w, si)) = sc.send(&mut out) {
+                    if si.to == t2_local {
+                        if let Some(tx_t2) = tx_t2_srv_opt.as_ref() {
+                            let _ = tx_t2.try_send(out[..w].to_vec());
+                        }
+                    } else {
+                        let _ = srv_udp.send_to(&out[..w], si.to).await;
+                    }
+                }
+                if sc.timeout() == Some(Duration::ZERO) {
+                    sc.on_timeout();
+                }
+            }
+
+            if let Ok(n) = tokio::time::timeout(Duration::from_millis(3), relay.recv_pkt(&mut buf)).await.unwrap_or(Ok(0)) {
+                if n > 0 {
+                    let _ = cli_conn.recv(&mut buf[..n], quiche::RecvInfo { from: srv_addr, to: relay.local_addr() });
+                }
+            }
+            if cli_conn.timeout() == Some(Duration::ZERO) {
+                cli_conn.on_timeout();
+            }
+
+            if cli_conn.is_established() && cli_h3.is_none() {
+                let mut ch3 = quiche::h3::Connection::with_transport(&mut cli_conn, &masque_h3::build_h3_config().unwrap()).unwrap();
+                connect_sid = Some(ch3.send_request(&mut cli_conn, &masque_h3::connect_ip_headers("cloudflareaccess.com", true), false).unwrap());
+                cli_h3 = Some(ch3);
+            }
+            if let Some(ch3) = cli_h3.as_mut() {
+                while let Ok((sid, ev)) = ch3.poll(&mut cli_conn) {
+                    if Some(sid) == connect_sid {
+                        if let quiche::h3::Event::Headers { list, .. } = ev {
+                            if list.iter().any(|h| h.name() == b":status" && h.value() == b"200") {
+                                cli_got_200 = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if cli_got_200 {
+                let flow_id = connect_sid.unwrap() / 4;
+                let _ = cli_conn.dgram_send(&datagram::wrap_h3_dgram(flow_id, &sample_ip));
+            }
+            while let Ok(len) = cli_conn.dgram_recv(&mut dgram_buf) {
+                if datagram::unwrap_h3_dgram(&dgram_buf[..len]).is_some() {
+                    if switched {
+                        phase2_echoes += 1;
+                    } else {
+                        phase1_echoes += 1;
+                    }
+                }
+            }
+            if !switched && phase1_echoes >= 5 {
+                // Abruptly drop Tunnel 2 channels AND switch to lossy direct_udp!
+                relay.use_direct = true;
+                rx_t2_srv_opt = None;
+                tx_t2_srv_opt = None;
+                switched = true;
+            }
+        }
+        assert!(switched, "never switched to direct");
+        assert!(relay.direct_rx_seen, "direct_rx_seen remained false under loss");
+        assert!(phase2_echoes >= 15, "expected >=15 post-migration echoes under loss, got {phase2_echoes}");
+    }
+
+    #[tokio::test]
+    async fn local_quiche_migration_blackhole_100ms_then_burst() {
+        let group = boring::ec::EcGroup::from_curve_name(boring::nid::Nid::X9_62_PRIME256V1).unwrap();
+        let ec = boring::ec::EcKey::generate(&group).unwrap();
+        let pkey = boring::pkey::PKey::from_ec_key(ec).unwrap();
+        let mut x509b = boring::x509::X509Builder::new().unwrap();
+        x509b.set_version(2).unwrap();
+        x509b.set_pubkey(&pkey).unwrap();
+        let nb = boring::asn1::Asn1Time::days_from_now(0).unwrap();
+        let na = boring::asn1::Asn1Time::days_from_now(1).unwrap();
+        x509b.set_not_before(&nb).unwrap();
+        x509b.set_not_after(&na).unwrap();
+        x509b.sign(&pkey, boring::hash::MessageDigest::sha256()).unwrap();
+        let cert = x509b.build();
+        let tls_mat = tls::TlsMaterial {
+            cert_der: cert.to_der().unwrap(),
+            key_der: pkey.private_key_to_der_pkcs8().unwrap(),
+            cert_pem: cert.to_pem().unwrap(),
+            key_pem: pkey.private_key_to_pem_pkcs8().unwrap(),
+            endpoint_pub_key_spki_der: pkey.public_key_to_der().unwrap(),
+        };
+
+        let (tx_t2_out, rx_t2_srv) = mpsc::channel::<Vec<u8>>(64);
+        let (tx_t2_srv, rx_t2_in) = mpsc::channel::<Vec<u8>>(64);
+        let mut rx_t2_srv_opt = Some(rx_t2_srv);
+        let mut tx_t2_srv_opt = Some(tx_t2_srv);
+        let direct_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let srv_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_udp.local_addr().unwrap();
+        direct_udp.connect(srv_addr).await.unwrap();
+
+        let t2_local: SocketAddr = "10.0.0.2:55557".parse().unwrap();
+        let mut relay = SwitchableRelay {
+            use_direct: false,
+            tx_tunnel2: tx_t2_out,
+            rx_tunnel2: rx_t2_in,
+            direct_udp: Arc::clone(&direct_udp),
+            direct_tx_count: 0,
+            direct_rx_seen: false,
+            tunnel2_local_addr: t2_local,
+            peer_addr: srv_addr,
+        };
+
+        let mut cli_cfg = masque_h3::build_quiche_config(&tls_mat, 1280, true).unwrap();
+        let mut srv_cfg = masque_h3::build_quiche_config(&tls_mat, 1280, true).unwrap();
+        let scid = masque_h3::random_scid();
+        let mut cli_conn =
+            quiche::connect(Some("speed.cloudflare.com"), &scid, t2_local, srv_addr, &mut cli_cfg).unwrap();
+
+        let mut srv_conn: Option<quiche::Connection> = None;
+        let mut srv_h3: Option<quiche::h3::Connection> = None;
+        let mut cli_h3: Option<quiche::h3::Connection> = None;
+        let mut connect_sid: Option<u64> = None;
+        let mut cli_got_200 = false;
+        let mut phase1_echoes = 0usize;
+        let mut phase2_echoes = 0usize;
+        let mut blackhole_until: Option<tokio::time::Instant> = None;
+
+        let mut out = vec![0u8; MAX_UDP_PACKET_SIZE];
+        let mut buf = vec![0u8; MAX_UDP_PACKET_SIZE];
+        let mut dgram_buf = vec![0u8; MAX_UDP_PACKET_SIZE];
+        let sample_ip = vec![0x45u8; 64];
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while phase2_echoes < 10 && tokio::time::Instant::now() < deadline {
+            flush_quic_relay(&mut cli_conn, &mut relay, &mut out).await.unwrap();
+
+            if let Some(rx_t2) = rx_t2_srv_opt.as_mut() {
+                while let Ok(pkt) = rx_t2.try_recv() {
+                    if srv_conn.is_none() {
+                        let s_scid = masque_h3::random_scid();
+                        srv_conn = Some(quiche::accept(&s_scid, None, srv_addr, t2_local, &mut srv_cfg).unwrap());
+                    }
+                    if let Some(sc) = srv_conn.as_mut() {
+                        let _ = sc.recv(&mut pkt.clone(), quiche::RecvInfo { from: t2_local, to: srv_addr });
+                    }
+                }
+            }
+            while let Ok((n, from)) = tokio::time::timeout(Duration::from_millis(2), srv_udp.recv_from(&mut buf))
+                .await
+                .unwrap_or(Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "")))
+            {
+                // Intentionally blackhole ALL packets (ACKs + PATH_RESPONSE) for 100ms after switch!
+                if blackhole_until.is_some_and(|u| tokio::time::Instant::now() < u) {
+                    continue;
+                }
+                if let Some(sc) = srv_conn.as_mut() {
+                    let _ = sc.recv(&mut buf[..n], quiche::RecvInfo { from, to: srv_addr });
+                }
+            }
+
+            if let Some(sc) = srv_conn.as_mut() {
+                if sc.is_established() && srv_h3.is_none() {
+                    srv_h3 = Some(quiche::h3::Connection::with_transport(sc, &masque_h3::build_h3_config().unwrap()).unwrap());
+                }
+                if let Some(sh3) = srv_h3.as_mut() {
+                    while let Ok((sid, ev)) = sh3.poll(sc) {
+                        if let quiche::h3::Event::Headers { .. } = ev {
+                            let resp = vec![quiche::h3::Header::new(b":status", b"200")];
+                            sh3.send_response(sc, sid, &resp, false).unwrap();
+                        }
+                    }
+                }
+                while let Ok(len) = sc.dgram_recv(&mut dgram_buf) {
+                    if let Some((fid, ip)) = datagram::unwrap_h3_dgram(&dgram_buf[..len]) {
+                        let _ = sc.dgram_send(&datagram::wrap_h3_dgram(fid, ip));
+                    }
+                }
+                while let Ok((w, si)) = sc.send(&mut out) {
+                    if si.to == t2_local {
+                        if let Some(tx_t2) = tx_t2_srv_opt.as_ref() {
+                            let _ = tx_t2.try_send(out[..w].to_vec());
+                        }
+                    } else if !blackhole_until.is_some_and(|u| tokio::time::Instant::now() < u) {
+                        let _ = srv_udp.send_to(&out[..w], si.to).await;
+                    }
+                }
+                if sc.timeout() == Some(Duration::ZERO) {
+                    sc.on_timeout();
+                }
+            }
+
+            if let Ok(n) = tokio::time::timeout(Duration::from_millis(3), relay.recv_pkt(&mut buf)).await.unwrap_or(Ok(0)) {
+                if n > 0 {
+                    let _ = cli_conn.recv(&mut buf[..n], quiche::RecvInfo { from: srv_addr, to: relay.local_addr() });
+                }
+            }
+            if cli_conn.timeout() == Some(Duration::ZERO) {
+                cli_conn.on_timeout();
+            }
+
+            if cli_conn.is_established() && cli_h3.is_none() {
+                let mut ch3 = quiche::h3::Connection::with_transport(&mut cli_conn, &masque_h3::build_h3_config().unwrap()).unwrap();
+                connect_sid = Some(ch3.send_request(&mut cli_conn, &masque_h3::connect_ip_headers("cloudflareaccess.com", true), false).unwrap());
+                cli_h3 = Some(ch3);
+            }
+            if let Some(ch3) = cli_h3.as_mut() {
+                while let Ok((sid, ev)) = ch3.poll(&mut cli_conn) {
+                    if Some(sid) == connect_sid {
+                        if let quiche::h3::Event::Headers { list, .. } = ev {
+                            if list.iter().any(|h| h.name() == b":status" && h.value() == b"200") {
+                                cli_got_200 = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if cli_got_200 {
+                let flow_id = connect_sid.unwrap() / 4;
+                let _ = cli_conn.dgram_send(&datagram::wrap_h3_dgram(flow_id, &sample_ip));
+            }
+            while let Ok(len) = cli_conn.dgram_recv(&mut dgram_buf) {
+                if datagram::unwrap_h3_dgram(&dgram_buf[..len]).is_some() {
+                    if blackhole_until.is_some() {
+                        phase2_echoes += 1;
+                    } else {
+                        phase1_echoes += 1;
+                    }
+                }
+            }
+            if blackhole_until.is_none() && phase1_echoes >= 3 {
+                relay.use_direct = true;
+                rx_t2_srv_opt = None;
+                tx_t2_srv_opt = None;
+                blackhole_until = Some(tokio::time::Instant::now() + Duration::from_millis(100));
+            }
+        }
+        assert!(relay.direct_rx_seen, "direct_rx_seen remained false after 100ms blackhole");
+        assert!(phase2_echoes >= 10, "expected >=10 echoes after 100ms blackhole, got {phase2_echoes}");
+    }
 }

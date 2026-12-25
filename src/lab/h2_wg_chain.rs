@@ -1,8 +1,7 @@
-use anyhow::{Context, anyhow, bail};
+use crate::error::{Context, Result};
+use crate::{anyhow, bail};
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use futures::{SinkExt, StreamExt};
-use rand::Rng;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
@@ -23,7 +22,7 @@ pub async fn run_h2_wg_chain(
     args: &cli::ConnectArgs,
     wg_conf_path: &Path,
     pq_enabled: bool,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let raw_wg_mtu = args.mtu.unwrap_or(CHAIN_WG_MTU_MIN);
     if !(CHAIN_WG_MTU_MIN..=CHAIN_WG_MTU_MAX).contains(&raw_wg_mtu) {
         bail!(
@@ -64,7 +63,7 @@ pub async fn run_h2_wg_chain(
     );
     tokio::time::sleep(std::time::Duration::from_secs(super::INTER_TUNNEL_SETTLE_SECS)).await;
 
-    let local_port: u16 = rand::thread_rng().gen_range(49152..=65535);
+    let local_port: u16 = crate::util::rand_u16_range(49152, 65535);
     let local_udp_addr = match wg_profile.endpoint.ip() {
         IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(h2_v4), local_port),
         IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(h2_v6), local_port),
@@ -159,7 +158,7 @@ pub async fn run_h2_wg_chain(
                     _ => {}
                 }
             }
-            maybe_udp = transport.udp_read.next() => {
+            maybe_udp = transport.udp_read.recv() => {
                 let Some((payload, _src, _dst)) = maybe_udp else {
                     println!("[CHAIN-LAB] H2/netstack channel closed.");
                     break;

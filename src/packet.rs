@@ -1,17 +1,28 @@
-use etherparse::{Ipv4Header, Ipv4HeaderSlice, Ipv6Header, Ipv6HeaderSlice};
-use thiserror::Error;
+use crate::net_raw;
+use std::fmt;
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum PacketError {
-    #[error("empty packet")]
     Empty,
-    #[error("unknown IP version: {0}")]
     UnknownVersion(u8),
-    #[error("packet too short for IPv{version} header (got {len} bytes)")]
     TooShort { version: u8, len: usize },
-    #[error("TTL/hop limit too small: {0}")]
     TtlExpired(u8),
 }
+
+impl fmt::Display for PacketError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(f, "empty packet"),
+            Self::UnknownVersion(v) => write!(f, "unknown IP version: {v}"),
+            Self::TooShort { version, len } => {
+                write!(f, "packet too short for IPv{version} header (got {len} bytes)")
+            }
+            Self::TtlExpired(ttl) => write!(f, "TTL/hop limit too small: {ttl}"),
+        }
+    }
+}
+
+impl std::error::Error for PacketError {}
 
 /// Validates an outgoing IP packet, decrements its TTL or hop limit in-place, and updates the IPv4 header checksum.
 pub fn prepare_outgoing(buf: &mut [u8]) -> Result<u8, PacketError> {
@@ -21,37 +32,39 @@ pub fn prepare_outgoing(buf: &mut [u8]) -> Result<u8, PacketError> {
 
     match first >> 4 {
         4 => {
-            let (mut hdr, _) = Ipv4Header::from_slice(buf).map_err(|_| PacketError::TooShort {
-                version: 4,
-                len: buf.len(),
-            })?;
-            if hdr.time_to_live <= 1 {
-                return Err(PacketError::TtlExpired(hdr.time_to_live));
-            }
-            hdr.time_to_live -= 1;
-            hdr.header_checksum = hdr.calc_header_checksum();
-            let hdr_len = hdr.header_len();
-            hdr.write(&mut &mut buf[..hdr_len])
-                .map_err(|_| PacketError::TooShort {
+            if buf.len() < 20 {
+                return Err(PacketError::TooShort {
                     version: 4,
                     len: buf.len(),
-                })?;
+                });
+            }
+            let ihl = usize::from(buf[0] & 0x0F) * 4;
+            if ihl < 20 || buf.len() < ihl {
+                return Err(PacketError::TooShort {
+                    version: 4,
+                    len: buf.len(),
+                });
+            }
+            if buf[8] <= 1 {
+                return Err(PacketError::TtlExpired(buf[8]));
+            }
+            buf[8] -= 1;
+            buf[10..12].fill(0);
+            let csum = net_raw::internet_checksum(&buf[..ihl]);
+            buf[10..12].copy_from_slice(&csum.to_be_bytes());
             Ok(4)
         }
         6 => {
-            let (mut hdr, _) = Ipv6Header::from_slice(buf).map_err(|_| PacketError::TooShort {
-                version: 6,
-                len: buf.len(),
-            })?;
-            if hdr.hop_limit <= 1 {
-                return Err(PacketError::TtlExpired(hdr.hop_limit));
-            }
-            hdr.hop_limit -= 1;
-            hdr.write(&mut &mut buf[..Ipv6Header::LEN])
-                .map_err(|_| PacketError::TooShort {
+            if buf.len() < 40 {
+                return Err(PacketError::TooShort {
                     version: 6,
                     len: buf.len(),
-                })?;
+                });
+            }
+            if buf[7] <= 1 {
+                return Err(PacketError::TtlExpired(buf[7]));
+            }
+            buf[7] -= 1;
             Ok(6)
         }
         v => Err(PacketError::UnknownVersion(v)),
@@ -67,17 +80,21 @@ pub fn validate_incoming(buf: &[u8]) -> Result<u8, PacketError> {
 
     match first >> 4 {
         4 => {
-            Ipv4HeaderSlice::from_slice(buf).map_err(|_| PacketError::TooShort {
-                version: 4,
-                len: buf.len(),
-            })?;
+            if buf.len() < 20 || usize::from(buf[0] & 0x0F) * 4 < 20 {
+                return Err(PacketError::TooShort {
+                    version: 4,
+                    len: buf.len(),
+                });
+            }
             Ok(4)
         }
         6 => {
-            Ipv6HeaderSlice::from_slice(buf).map_err(|_| PacketError::TooShort {
-                version: 6,
-                len: buf.len(),
-            })?;
+            if buf.len() < 40 {
+                return Err(PacketError::TooShort {
+                    version: 6,
+                    len: buf.len(),
+                });
+            }
             Ok(6)
         }
         v => Err(PacketError::UnknownVersion(v)),
@@ -87,28 +104,18 @@ pub fn validate_incoming(buf: &[u8]) -> Result<u8, PacketError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use etherparse::IpNumber;
 
     #[test]
     fn test_ipv4_checksum() {
-        let mut hdr = Ipv4Header {
-            source: [10, 0, 0, 1],
-            destination: [10, 0, 0, 2],
-            time_to_live: 64,
-            protocol: IpNumber::TCP,
-            ..Default::default()
-        };
-        hdr.header_checksum = hdr.calc_header_checksum();
-        let bytes = hdr.to_bytes();
-
-        let mut v: u32 = (0..20)
-            .step_by(2)
-            .map(|i| u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]])))
-            .sum();
-        while v >> 16 != 0 {
-            v = (v & 0xFFFF) + (v >> 16);
-        }
-        assert_eq!(v as u16, 0xFFFF);
+        let mut bytes = [0u8; 20];
+        bytes[0] = 0x45;
+        bytes[8] = 64;
+        bytes[9] = 6;
+        bytes[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        bytes[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        let csum = net_raw::internet_checksum(&bytes);
+        bytes[10..12].copy_from_slice(&csum.to_be_bytes());
+        assert_eq!(net_raw::internet_checksum(&bytes), 0);
     }
 
     #[test]

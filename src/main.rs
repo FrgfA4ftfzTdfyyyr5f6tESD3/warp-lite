@@ -1,4 +1,4 @@
-use anyhow::{Context, anyhow, bail};
+use crate::error::{Context, Result};
 use socket2::SockRef;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
@@ -8,16 +8,21 @@ use tokio::net::UdpSocket;
 mod bridge;
 mod cli;
 mod config;
+mod cover;
 mod datagram;
+mod error;
 mod icmp;
+mod json;
 mod lab;
 mod masque_h2;
 mod masque_h3;
+mod net_raw;
 mod packet;
 mod register;
 mod route;
 mod tls;
 mod tun_dev;
+mod util;
 mod wireguard;
 
 const CONFIG_PATH: &str = "config.json";
@@ -28,10 +33,15 @@ const DEFAULT_ENDPOINT_PORT: u16 = 443;
 
 /// Runs the `warp-lite` MASQUE client entry point.
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> Result<()> {
     let Some(args) = cli::handle_cli(CONFIG_PATH).await? else {
         return Ok(());
     };
+    let cover_replay = args
+        .cover_file
+        .as_deref()
+        .map(|p| cover::CoverReplay::load(Path::new(p)).map(Arc::new))
+        .transpose()?;
 
     if let Some(conf_path) = args.wg_conf.as_deref() {
         if args.h2 {
@@ -59,6 +69,7 @@ async fn main() -> anyhow::Result<()> {
                     &args,
                     Path::new(conf_path),
                     pq_enabled,
+                    cover_replay,
                 )
                 .await;
             }
@@ -75,6 +86,7 @@ async fn main() -> anyhow::Result<()> {
                     &args,
                     Path::new(conf_path),
                     pq_enabled,
+                    cover_replay,
                 )
                 .await;
             }
@@ -88,6 +100,7 @@ async fn main() -> anyhow::Result<()> {
                     &args,
                     Path::new(conf_path),
                     pq_enabled,
+                    cover_replay,
                 )
                 .await;
             }
@@ -105,7 +118,7 @@ async fn main() -> anyhow::Result<()> {
         }
         let profile = wireguard::WireGuardProfile::from_conf_file(Path::new(conf_path), args.mtu)?;
         println!("[CONNECT] Connecting via WireGuard (.conf) to {} ...", profile.endpoint);
-        return wireguard::run_wireguard_mode(profile, &[]).await;
+        return wireguard::run_wireguard_mode(profile, &[], cover_replay).await;
     }
 
     let mtu = args.mtu.unwrap_or(tun_dev::TUN_MTU);
@@ -123,7 +136,7 @@ async fn main() -> anyhow::Result<()> {
             mtu,
         )?;
         println!("[CONNECT] Connecting via WireGuard (WARP) to {} ...", profile.endpoint);
-        return wireguard::run_wireguard_mode(profile, &cfg.exclude_ips).await;
+        return wireguard::run_wireguard_mode(profile, &cfg.exclude_ips, cover_replay).await;
     }
 
     let tls_material = tls::prepare_tls_material(&cfg)?;
@@ -156,12 +169,13 @@ async fn main() -> anyhow::Result<()> {
         &tls_material,
         mtu,
         pq_enabled,
+        cover_replay,
     )
     .await
 }
 
 /// Resolves the effective TLS SNI and persists `--sni` changes to `config.json`.
-fn resolve_and_persist_sni(cfg: &mut config::Config, cli_sni: Option<&str>) -> anyhow::Result<String> {
+fn resolve_and_persist_sni(cfg: &mut config::Config, cli_sni: Option<&str>) -> Result<String> {
     if let Some(raw) = cli_sni {
         let trimmed = raw.trim();
         if trimmed.is_empty()
@@ -193,9 +207,9 @@ async fn run_h2_mode(
     args: &cli::ConnectArgs,
     mtu: u16,
     pq_enabled: bool,
-) -> anyhow::Result<()> {
-    let client_cert_der = read_first_pem_der(tls_material.cert_pem_file.path())?;
-    let client_key_der = read_first_pem_der(tls_material.key_pem_file.path())?;
+) -> Result<()> {
+    let client_cert_der = &tls_material.cert_der;
+    let client_key_der = &tls_material.key_der;
     let expected_spki_der = if args.insecure {
         Vec::new()
     } else {
@@ -258,7 +272,7 @@ async fn run_h2_mode(
 pub async fn build_connected_udp_socket(
     remote_addr: SocketAddr,
     buffer_bytes: usize,
-) -> anyhow::Result<UdpSocket> {
+) -> Result<UdpSocket> {
     let local_bind = if remote_addr.is_ipv6() {
         "[::]:0"
     } else {
@@ -277,7 +291,7 @@ pub async fn build_connected_udp_socket(
 }
 
 /// Parses an endpoint string supporting IPv4, IPv6, IPv4:port, and [IPv6]:port.
-pub fn parse_endpoint(raw: &str, default_port: u16) -> anyhow::Result<SocketAddr> {
+pub fn parse_endpoint(raw: &str, default_port: u16) -> Result<SocketAddr> {
     let s = raw.trim();
     if let Ok(sock) = s.parse::<SocketAddr>() {
         return Ok(sock);
@@ -289,7 +303,7 @@ pub fn parse_endpoint(raw: &str, default_port: u16) -> anyhow::Result<SocketAddr
 }
 
 /// Extracts and parses a bare IP address from a config string that may include CIDR notation.
-pub(crate) fn parse_config_ip<T: std::str::FromStr>(raw: &str, field: &str) -> anyhow::Result<T>
+pub(crate) fn parse_config_ip<T: std::str::FromStr>(raw: &str, field: &str) -> Result<T>
 where
     T::Err: std::fmt::Display,
 {
@@ -302,9 +316,8 @@ where
 }
 
 /// Reads the first PEM block from a file and returns its decoded DER bytes.
-pub(crate) fn read_first_pem_der(path: &Path) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn read_first_pem_der(path: &Path) -> Result<Vec<u8>> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read PEM file: {}", path.display()))?;
-    let parsed = pem::parse(raw).context("failed to parse PEM block")?;
-    Ok(parsed.into_contents())
+    config::parse_pem_der(&raw).context("failed to parse PEM block")
 }

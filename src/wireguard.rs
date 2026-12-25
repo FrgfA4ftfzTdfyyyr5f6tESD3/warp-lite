@@ -1,9 +1,7 @@
-use anyhow::{Context, anyhow, bail};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use crate::error::{Context, Result};
+use crate::{anyhow, bail};
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use rand::{Rng, RngCore};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
@@ -57,7 +55,7 @@ impl WireGuardProfile {
         use_ipv6: bool,
         legacy: bool,
         mtu: u16,
-    ) -> Result<Self, anyhow::Error> {
+    ) -> Result<Self> {
         let raw_endpoint = endpoint_override.unwrap_or(if use_ipv6 {
             &wg.endpoint_v6
         } else {
@@ -88,7 +86,7 @@ impl WireGuardProfile {
     }
 
     /// Parses a standard WireGuard `.conf` file into a `WireGuardProfile`.
-    pub fn from_conf_file(path: &Path, mtu_override: Option<u16>) -> Result<Self, anyhow::Error> {
+    pub fn from_conf_file(path: &Path, mtu_override: Option<u16>) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read WireGuard config {}", path.display()))?;
 
@@ -149,7 +147,8 @@ impl WireGuardProfile {
 pub async fn run_wireguard_mode(
     profile: WireGuardProfile,
     exclude_ips: &[String],
-) -> anyhow::Result<()> {
+    cover: Option<Arc<crate::cover::CoverReplay>>,
+) -> Result<()> {
     let mtu = profile.mtu;
     let buf_len = usize::from(mtu).saturating_add(256).max(2048);
     let endpoint_ip = profile.endpoint.ip();
@@ -165,6 +164,9 @@ pub async fn run_wireguard_mode(
     );
 
     let udp = crate::build_connected_udp_socket(profile.endpoint, WG_UDP_BUFFER_BYTES).await?;
+    if let Some(ref replay) = cover {
+        crate::cover::send_lead_in(&udp, replay, "WG").await?;
+    }
     let mut udp_buf = vec![0u8; buf_len];
     let mut enc_buf = vec![0u8; buf_len];
     let mut dec_buf = vec![0u8; buf_len];
@@ -283,7 +285,7 @@ async fn complete_handshake(
     udp_buf: &mut [u8],
     enc_buf: &mut [u8],
     dec_buf: &mut [u8],
-) -> anyhow::Result<[u8; 4]> {
+) -> Result<[u8; 4]> {
     let mut session_tag = [0u8; 4];
 
     if let TunnResult::WriteToNetwork(pkt) = tunn.format_handshake_initiation(enc_buf, false) {
@@ -331,7 +333,7 @@ async fn run_wg_io_loop(
     buf_len: usize,
     mut rx_from_tun: mpsc::Receiver<Vec<u8>>,
     tx_to_tun: mpsc::Sender<Vec<u8>>,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let mut udp_buf = vec![0u8; buf_len];
     let mut enc_buf = vec![0u8; buf_len];
     let mut dec_buf = vec![0u8; buf_len];
@@ -395,7 +397,7 @@ async fn handle_decapsulate(
     tx_to_tun: &mpsc::Sender<Vec<u8>>,
     session_tag: &mut [u8; 4],
     transport: WireGuardTransport,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let raw_len = src.len();
     let (msg_type, pkt_slice) = if transport == WireGuardTransport::WarpModern {
         if raw_len < 8 || src[0] == WG_WARP_CONTROL_PACKET {
@@ -448,19 +450,19 @@ async fn send_wg_packet(
     pkt: &mut [u8],
     session_tag: [u8; 4],
     transport: WireGuardTransport,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let orig_type = pkt.first().copied().unwrap_or(0);
     if transport == WireGuardTransport::WarpModern && pkt.len() >= 8 {
         if pkt.len() == WG_HANDSHAKE_INIT_LEN && orig_type == 1 {
-            let tail_len = rand::thread_rng().gen_range(WG_INIT_TAIL_MIN..=WG_INIT_TAIL_MAX);
+            let tail_len = crate::util::rand_range_usize(WG_INIT_TAIL_MIN, WG_INIT_TAIL_MAX);
             let total_len = WG_HANDSHAKE_INIT_LEN + tail_len;
             let mut framed = [0u8; WG_HANDSHAKE_INIT_LEN + WG_INIT_TAIL_MAX];
             framed[..WG_HANDSHAKE_INIT_LEN].copy_from_slice(pkt);
             add_session_affinity_tag(session_tag, &mut framed[..WG_HANDSHAKE_INIT_LEN]);
             if framed[132..148] == [0u8; 16] {
-                rand::thread_rng().fill_bytes(&mut framed[132..148]);
+                crate::util::rand_bytes(&mut framed[132..148]);
             }
-            rand::thread_rng().fill_bytes(&mut framed[WG_HANDSHAKE_INIT_LEN..total_len]);
+            crate::util::rand_bytes(&mut framed[WG_HANDSHAKE_INIT_LEN..total_len]);
             println!("[WG] Sent handshake initiation ({total_len}B, tag={session_tag:02x?})");
             udp.send(&framed[..total_len])
                 .await
@@ -499,9 +501,8 @@ fn clear_session_affinity_tag(pkt: &mut [u8]) -> (u8, Option<[u8; 4]>) {
 }
 
 /// Decodes a Base64-encoded 32-byte WireGuard key.
-fn decode_key_32(raw: &str, field: &str) -> anyhow::Result<[u8; 32]> {
-    let bytes = STANDARD
-        .decode(raw.trim())
+fn decode_key_32(raw: &str, field: &str) -> Result<[u8; 32]> {
+    let bytes = crate::util::b64_decode(raw.trim())
         .with_context(|| format!("failed to decode WireGuard {field} from base64"))?;
     bytes
         .try_into()
@@ -529,7 +530,7 @@ fn strip_cidr(raw: &str) -> String {
 }
 
 /// Validates a required IP address field (stripping optional CIDR) and returns its normalized string.
-fn parse_required_ip<T: std::str::FromStr>(raw: &str, field: &str) -> anyhow::Result<String>
+fn parse_required_ip<T: std::str::FromStr>(raw: &str, field: &str) -> Result<String>
 where
     T::Err: std::fmt::Display,
 {
@@ -540,4 +541,154 @@ where
     ip.parse::<T>()
         .map_err(|err| anyhow!("invalid `{field}` in config.json ({ip}): {err}"))?;
     Ok(ip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_wg_0xc0_handshake_and_data_roundtrip() {
+        let mut c_bytes = [0u8; 32];
+        let mut s_bytes = [0u8; 32];
+        crate::util::rand_bytes(&mut c_bytes);
+        crate::util::rand_bytes(&mut s_bytes);
+        let c_priv = StaticSecret::from(c_bytes);
+        let c_pub = PublicKey::from(&c_priv);
+        let s_priv = StaticSecret::from(s_bytes);
+        let s_pub = PublicKey::from(&s_priv);
+
+        let mut client = Tunn::new(c_priv, s_pub, None, None, 0, None);
+        let mut server = Tunn::new(s_priv, c_pub, None, None, 1, None);
+
+        let cli_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv_udp.local_addr().unwrap();
+        cli_udp.connect(srv_addr).await.unwrap();
+        let cli_addr = cli_udp.local_addr().unwrap();
+
+        let mut out = [0u8; 2048];
+        let mut srv_out = [0u8; 2048];
+        let mut recv = [0u8; 2048];
+        let mut session_tag = [0u8; 4];
+
+        // 1. Client sends 0xC0-framed handshake init
+        let TunnResult::WriteToNetwork(init) = client.format_handshake_initiation(&mut out, false) else {
+            panic!("expected handshake init");
+        };
+        send_wg_packet(&cli_udp, init, session_tag, WireGuardTransport::WarpModern)
+            .await
+            .unwrap();
+
+        // 2. Server receives, strips 0xC0 + init tail, decapsulates, and responds with 0xC2 + tag
+        let (n, from) = srv_udp.recv_from(&mut recv).await.unwrap();
+        assert_eq!(from, cli_addr);
+        assert_eq!(recv[0] & 0xF0, WG_WARP_TYPE_MASK);
+        assert!(n >= WG_HANDSHAKE_INIT_LEN + WG_INIT_TAIL_MIN);
+        let mut init_plain = recv[..WG_HANDSHAKE_INIT_LEN].to_vec();
+        let (mtype, _) = clear_session_affinity_tag(&mut init_plain);
+        assert_eq!(mtype, 1);
+
+        let TunnResult::WriteToNetwork(resp) = server.decapsulate(None, &init_plain, &mut srv_out) else {
+            panic!("expected handshake response");
+        };
+        let srv_tag = [0x02, 0x47, 0x05, 0xAA];
+        add_session_affinity_tag(srv_tag, resp);
+        srv_udp.send_to(resp, from).await.unwrap();
+
+        // 3. Client receives 0xC2, extracts tag, completes handshake
+        let n = cli_udp.recv(&mut recv).await.unwrap();
+        let (rtype, extracted) = clear_session_affinity_tag(&mut recv[..n]);
+        assert_eq!(rtype, 2);
+        assert_eq!(extracted, Some(srv_tag));
+        session_tag = extracted.unwrap();
+        let _ = client.decapsulate(None, &recv[..n], &mut out);
+
+        // 4. Client sends an encrypted IPv4 packet with 0xC0 framing -> server decrypts exact payload
+        let ip_pkt = crate::net_raw::build_icmpv4_echo(
+            Ipv4Addr::new(172, 16, 0, 2),
+            Ipv4Addr::new(1, 1, 1, 1),
+            1,
+            1,
+            b"wg-sim",
+        );
+        let TunnResult::WriteToNetwork(enc) = client.encapsulate(&ip_pkt, &mut out) else {
+            panic!("expected encrypted WG packet");
+        };
+        send_wg_packet(&cli_udp, enc, session_tag, WireGuardTransport::WarpModern)
+            .await
+            .unwrap();
+
+        let (n, _) = srv_udp.recv_from(&mut recv).await.unwrap();
+        assert_eq!(&recv[1..5], &session_tag);
+        let (_, _) = clear_session_affinity_tag(&mut recv[..n]);
+        match server.decapsulate(None, &recv[..n], &mut srv_out) {
+            TunnResult::WriteToTunnelV4(dec, _) => assert_eq!(dec, ip_pkt.as_slice()),
+            other => panic!("expected WriteToTunnelV4, got {other:?}"),
+        }
+
+        // 5. Adversarial: 200-packet burst + duplicate/replay rejection
+        for seq in 2u16..=201 {
+            let pkt = crate::net_raw::build_icmpv4_echo(
+                Ipv4Addr::new(172, 16, 0, 2),
+                Ipv4Addr::new(1, 1, 1, 1),
+                1,
+                seq,
+                b"wg-burst",
+            );
+            let TunnResult::WriteToNetwork(enc) = client.encapsulate(&pkt, &mut out) else {
+                panic!("expected encrypted WG packet");
+            };
+            let wire = enc.to_vec();
+            send_wg_packet(&cli_udp, enc, session_tag, WireGuardTransport::WarpModern)
+                .await
+                .unwrap();
+            let (n, _) = srv_udp.recv_from(&mut recv).await.unwrap();
+            let (_, _) = clear_session_affinity_tag(&mut recv[..n]);
+            match server.decapsulate(None, &recv[..n], &mut srv_out) {
+                TunnResult::WriteToTunnelV4(dec, _) => assert_eq!(dec, pkt.as_slice()),
+                other => panic!("expected WriteToTunnelV4 on seq={seq}, got {other:?}"),
+            }
+            // Replay of the exact same ciphertext must be rejected (Err or Done, never WriteToTunnelV4)
+            let mut replay = wire;
+            if matches!(
+                server.decapsulate(None, &mut replay, &mut srv_out),
+                TunnResult::WriteToTunnelV4(_, _)
+            ) {
+                panic!("replayed WireGuard packet was accepted!");
+            }
+        }
+
+        // 6. Adversarial: large counter jump (>2050 packets dropped) + stale packet outside replay window
+        let mut stale_wire = Vec::new();
+        for i in 0..2100u16 {
+            let pkt = crate::net_raw::build_icmpv4_echo(
+                Ipv4Addr::new(172, 16, 0, 2),
+                Ipv4Addr::new(1, 1, 1, 1),
+                2,
+                i,
+                b"jump",
+            );
+            let TunnResult::WriteToNetwork(enc) = client.encapsulate(&pkt, &mut out) else {
+                panic!("expected enc");
+            };
+            if i == 0 {
+                stale_wire = enc.to_vec();
+            } else if i == 2099 {
+                // Deliver only packet #2099 after a 2099-packet gap
+                match server.decapsulate(None, enc, &mut srv_out) {
+                    TunnResult::WriteToTunnelV4(dec, _) => assert_eq!(dec, pkt.as_slice()),
+                    other => panic!("expected WriteToTunnelV4 after counter jump, got {other:?}"),
+                }
+            }
+        }
+        // Now stale packet #0 must be outside the 2000-packet replay window and rejected!
+        assert!(
+            !matches!(
+                server.decapsulate(None, &mut stale_wire, &mut srv_out),
+                TunnResult::WriteToTunnelV4(_, _)
+            ),
+            "stale packet outside replay window was accepted!"
+        );
+    }
 }

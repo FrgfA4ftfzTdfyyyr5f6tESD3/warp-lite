@@ -1,9 +1,10 @@
-use anyhow::bail;
+use crate::bail;
+use crate::error::Result;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use rand::Rng;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::{cli, config, tls, wireguard};
 
@@ -21,7 +22,8 @@ pub async fn run_wg_roam_over_h2(
     args: &cli::ConnectArgs,
     wg_conf_path: &Path,
     pq_enabled: bool,
-) -> anyhow::Result<()> {
+    cover: Option<Arc<crate::cover::CoverReplay>>,
+) -> Result<()> {
     let raw_wg_mtu = args.mtu.unwrap_or(ROAM_WG_MTU_MIN);
     if !(ROAM_WG_MTU_MIN..=ROAM_WG_MTU_MAX).contains(&raw_wg_mtu) {
         bail!(
@@ -62,7 +64,7 @@ pub async fn run_wg_roam_over_h2(
     );
     tokio::time::sleep(std::time::Duration::from_secs(super::INTER_TUNNEL_SETTLE_SECS)).await;
 
-    let local_port: u16 = rand::thread_rng().gen_range(49152..=65535);
+    let local_port: u16 = crate::util::rand_u16_range(49152, 65535);
     let local_udp_addr = match wg_profile.endpoint.ip() {
         IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(h2_v4), local_port),
         IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(h2_v6), local_port),
@@ -101,16 +103,45 @@ pub async fn run_wg_roam_over_h2(
         super::POST_HANDSHAKE_SETTLE_SECS,
         wg_profile.endpoint
     );
-    tokio::time::sleep(std::time::Duration::from_secs(super::POST_HANDSHAKE_SETTLE_SECS)).await;
-
     let udp =
         crate::build_connected_udp_socket(wg_profile.endpoint, super::WG_UDP_BUFFER_BYTES).await?;
-    if let TunnResult::WriteToNetwork(keepalive) = tunn.encapsulate(&[], &mut encap_buf) {
-        let _ = udp.send(keepalive).await;
-    }
+
+    let settle = tokio::time::sleep(std::time::Duration::from_secs(
+        super::POST_HANDSHAKE_SETTLE_SECS,
+    ));
+    let prewarm = async {
+        if let Some(ref replay) = cover {
+            crate::cover::send_lead_in(&udp, replay, "ROAM-LAB").await
+        } else {
+            Ok(())
+        }
+    };
+    let (_, prewarm_res) = tokio::join!(settle, prewarm);
+    prewarm_res?;
+
+    let sent_probe_len = match tunn.encapsulate(&[], &mut encap_buf) {
+        TunnResult::WriteToNetwork(keepalive) => {
+            let _ = udp.send(keepalive).await;
+            keepalive.len()
+        }
+        _ => {
+            let src_v4: Ipv4Addr = wg_profile
+                .ipv4
+                .as_deref()
+                .and_then(|s| s.split('/').next()?.trim().parse::<Ipv4Addr>().ok())
+                .unwrap_or(Ipv4Addr::new(10, 0, 0, 2));
+            let ping = super::build_roam_icmp_probe(src_v4);
+            if let TunnResult::WriteToNetwork(out) = tunn.encapsulate(&ping, &mut encap_buf) {
+                let _ = udp.send(out).await;
+                out.len()
+            } else {
+                0
+            }
+        }
+    };
 
     transport.close();
-    println!("[ROAM-LAB] Sent roaming keepalive on direct socket; H2 transport closed & dropped.");
+    println!("[ROAM-LAB] Sent roaming Type 4 probe ({sent_probe_len}B) on direct socket; H2 transport closed & dropped.");
 
     super::run_direct_roam_loop(
         "ROAM-LAB",

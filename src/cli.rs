@@ -1,76 +1,66 @@
-use anyhow::{Result, bail};
-use clap::{Args, Parser, Subcommand};
+use crate::error::Result;
+use crate::{anyhow, bail};
 use std::path::Path;
 
 use crate::{config, register};
 
-#[derive(Parser)]
-#[command(
-    name = "warp-lite",
-    version,
-    about = "Lightweight Cloudflare WARP client (MASQUE H3/H2 & WireGuard)",
-    after_help = "Examples:\n  warp-lite connect\n  warp-lite connect --h2 --insecure -e [2606:4700:103::2]:443\n  warp-lite connect --h2 --wg-conf wg0.conf --insecure -e [2606:4700:103::2]:443\n  warp-lite connect --h2 --wg-conf wg0.conf --roam --insecure -e [2606:4700:103::2]:443\n  warp-lite connect --h2 --wg-conf wg0.conf --wg --insecure -e [2606:4700:103::2]:443\n  warp-lite connect --h2 --wg-conf wg0.conf --wg --warp-endpoint [2606:4700:d0::a29f:c005]:2408 --insecure -e [2606:4700:103::2]:443\n  warp-lite connect --h2 --wg-conf wg0.conf --h3 --warp-endpoint [2606:4700:103::2]:8443 --insecure -e [2606:4700:103::2]:443\n  warp-lite connect --wg\n  warp-lite connect --wg --wg-legacy\n  warp-lite connect --wg-conf wg0.conf\n  warp-lite connect --mtu 1400 --ipv6\n  warp-lite register --force"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Option<Commands>,
-}
+const HELP_TEXT: &str = "\
+Lightweight Cloudflare WARP client (MASQUE H3/H2 & WireGuard)
 
-#[derive(Subcommand)]
-enum Commands {
-    /// Connect to the Cloudflare WARP tunnel (default)
-    Connect(ConnectArgs),
-    /// Register new MASQUE and WireGuard device profiles in config.json
-    Register {
-        /// Overwrite an existing config.json file
-        #[arg(short, long)]
-        force: bool,
-    },
-    /// Remove the existing config.json file
-    Reset,
-}
+Usage: warp-lite [COMMAND] [OPTIONS]
+
+Commands:
+  connect   Connect to the Cloudflare WARP tunnel (default)
+  register  Register new MASQUE and WireGuard device profiles in config.json
+  reset     Remove the existing config.json file
+
+Options (connect):
+  -e, --endpoint <IP[:PORT]>       Override endpoint address
+  -6, --ipv6                       Use IPv6 endpoint from config.json
+      --h2                         Use HTTP/2 over TCP + BoringSSL
+      --wg                         Use WireGuard (WARP 0xC0)
+      --wg-legacy                  Use legacy WireGuard framing (0x01..0x04)
+      --wg-conf <PATH>             Use WireGuard with a standard .conf file
+      --insecure                   Skip endpoint SPKI public key pinning in H2
+      --no-pq                      Disable Post-Quantum key exchange
+      --roam                       Mode 4: H2 -> WG .conf -> direct OS UDP
+      --h3                         Mode 3: H2 -> WG .conf -> WARP H3 -> direct OS UDP
+      --warp-endpoint <IP[:PORT]>  Override WARP endpoint in 3-tunnel mode
+      --sni <HOSTNAME>             Set and persist custom TLS SNI hostname
+      --cover-file <PATH>          Replay Protocol 19 (.hex/.bin) cover on direct UDP
+      --mtu <576..=9000>           Set TUN interface MTU
+  -h, --help                       Print help
+  -V, --version                    Print version
+
+Options (register):
+  -f, --force                      Overwrite an existing config.json file
+
+Examples:
+  warp-lite connect
+  warp-lite connect --h2 --insecure -e [2606:4700:103::2]:443
+  warp-lite connect --h2 --wg-conf wg0.conf --insecure -e [2606:4700:103::2]:443
+  warp-lite connect --h2 --wg-conf wg0.conf --roam --insecure -e [2606:4700:103::2]:443
+  warp-lite connect --h2 --wg-conf wg0.conf --wg --insecure -e [2606:4700:103::2]:443
+  warp-lite connect --h2 --wg-conf wg0.conf --h3 --warp-endpoint [2606:4700:103::2]:8095 --insecure -e [2606:4700:103::2]:443
+  warp-lite connect --wg
+  warp-lite connect --wg-conf wg0.conf
+  warp-lite register --force";
 
 /// Holds parsed CLI options for establishing a tunnel connection.
-#[derive(Args)]
 pub struct ConnectArgs {
-    /// Override the endpoint address (IPv4, IPv6, IPv4:PORT, or [IPv6]:PORT)
-    #[arg(short, long, value_name = "IP[:PORT]")]
     pub endpoint: Option<String>,
-    /// Use the IPv6 endpoint from config.json when --endpoint is not set
-    #[arg(short = '6', long)]
     pub ipv6: bool,
-    /// Use HTTP/2 over TCP + BoringSSL instead of QUIC/HTTP3
-    #[arg(long)]
     pub h2: bool,
-    /// Use WireGuard (boringtun) with the WARP profile in config.json
-    #[arg(long)]
     pub wg: bool,
-    /// Use legacy standard WireGuard framing (0x01..0x04) instead of 0xC0 WARP stealth
-    #[arg(long)]
     pub wg_legacy: bool,
-    /// Use WireGuard (boringtun) with a standard .conf file
-    #[arg(long, value_name = "PATH")]
     pub wg_conf: Option<String>,
-    /// Skip endpoint SPKI public key pinning in HTTP/2 mode
-    #[arg(long)]
     pub insecure: bool,
-    /// Disable Post-Quantum key exchange (H3/H2 TLS) and advertise pq-enabled: false
-    #[arg(long)]
     pub no_pq: bool,
-    /// Handshake through H2 first, then roam directly onto OS UDP and close H2 (Mode 4)
-    #[arg(long)]
     pub roam: bool,
-    /// Migrate WARP QUIC/HTTP3 handshake over H2 + WG .conf, then switch directly to OS UDP (Mode 3 H3)
-    #[arg(long)]
     pub h3: bool,
-    /// Override the WARP WireGuard/H3 endpoint in 3-tunnel roaming/migration mode (IPv4:PORT or [IPv6]:PORT)
-    #[arg(long, value_name = "IP[:PORT]")]
     pub warp_endpoint: Option<String>,
-    /// Set and persist a custom TLS SNI hostname (applies to H2, H3, and chaining modes; use `reset` to restore default)
-    #[arg(long, value_name = "HOSTNAME")]
     pub sni: Option<String>,
-    /// Set the TUN interface MTU (576..=9000); defaults to .conf MTU or 1280
-    #[arg(long, value_parser = clap::value_parser!(u16).range(576..=9000))]
+    pub cover_file: Option<String>,
     pub mtu: Option<u16>,
 }
 
@@ -90,26 +80,145 @@ impl Default for ConnectArgs {
             roam: false,
             warp_endpoint: None,
             sni: None,
+            cover_file: None,
             mtu: None,
         }
     }
 }
 
+enum ParsedCommand {
+    Help,
+    Version,
+    Reset,
+    Register { force: bool },
+    Connect(ConnectArgs),
+}
+
+fn next_arg_value(
+    args: &[String],
+    idx: &mut usize,
+    inline_val: Option<&str>,
+    flag: &str,
+) -> Result<String> {
+    if let Some(v) = inline_val {
+        return Ok(v.to_string());
+    }
+    *idx += 1;
+    args.get(*idx)
+        .cloned()
+        .ok_or_else(|| anyhow!("missing value for {flag}"))
+}
+
+fn parse_cli_args() -> Result<ParsedCommand> {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    parse_cli_args_from(&raw)
+}
+
+fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
+    if raw.is_empty() {
+        return Ok(ParsedCommand::Connect(ConnectArgs::default()));
+    }
+
+    let mut idx = 0usize;
+    let first = raw[0].as_str();
+    match first {
+        "-h" | "--help" => return Ok(ParsedCommand::Help),
+        "-V" | "--version" => return Ok(ParsedCommand::Version),
+        "reset" => {
+            if raw.len() > 1 && matches!(raw[1].as_str(), "-h" | "--help") {
+                return Ok(ParsedCommand::Help);
+            }
+            if raw.len() > 1 {
+                bail!("unexpected argument '{}' for `reset`", raw[1]);
+            }
+            return Ok(ParsedCommand::Reset);
+        }
+        "register" => {
+            let mut force = false;
+            for arg in &raw[1..] {
+                match arg.as_str() {
+                    "-f" | "--force" => force = true,
+                    "-h" | "--help" => return Ok(ParsedCommand::Help),
+                    other => bail!("unexpected argument '{other}' for `register`"),
+                }
+            }
+            return Ok(ParsedCommand::Register { force });
+        }
+        "connect" => idx = 1,
+        _ => {}
+    }
+
+    let mut out = ConnectArgs::default();
+    while idx < raw.len() {
+        let token = raw[idx].as_str();
+        let (flag, inline_val) = match token.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (token, None),
+        };
+        match flag {
+            "-h" | "--help" => return Ok(ParsedCommand::Help),
+            "-V" | "--version" => return Ok(ParsedCommand::Version),
+            "-e" | "--endpoint" => {
+                out.endpoint = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+            }
+            "-6" | "--ipv6" => out.ipv6 = true,
+            "--h2" => out.h2 = true,
+            "--wg" => out.wg = true,
+            "--wg-legacy" => out.wg_legacy = true,
+            "--wg-conf" => {
+                out.wg_conf = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+            }
+            "--insecure" => out.insecure = true,
+            "--no-pq" => out.no_pq = true,
+            "--roam" => out.roam = true,
+            "--h3" => out.h3 = true,
+            "--warp-endpoint" => {
+                out.warp_endpoint = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+            }
+            "--sni" => {
+                out.sni = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+            }
+            "--cover-file" => {
+                out.cover_file = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+            }
+            "--mtu" => {
+                let val_str = next_arg_value(&raw, &mut idx, inline_val, flag)?;
+                let mtu: u16 = val_str
+                    .parse()
+                    .map_err(|_| anyhow!("invalid --mtu value '{val_str}'"))?;
+                if !(576..=9000).contains(&mtu) {
+                    bail!("--mtu must be between 576 and 9000 (got {mtu})");
+                }
+                out.mtu = Some(mtu);
+            }
+            other => bail!("unexpected argument '{other}' found\n\nUse `--help` for usage."),
+        }
+        idx += 1;
+    }
+
+    Ok(ParsedCommand::Connect(out))
+}
+
 /// Parses CLI arguments, executes `reset` or `register` if requested, and returns `ConnectArgs` for `connect`.
 pub async fn handle_cli(config_path: &str) -> Result<Option<ConnectArgs>> {
-    let cli = Cli::parse();
-
-    match cli.command {
-        Some(Commands::Reset) => {
+    match parse_cli_args()? {
+        ParsedCommand::Help => {
+            println!("{HELP_TEXT}");
+            Ok(None)
+        }
+        ParsedCommand::Version => {
+            println!("warp-lite {}", env!("CARGO_PKG_VERSION"));
+            Ok(None)
+        }
+        ParsedCommand::Reset => {
             reset_config(config_path)?;
             Ok(None)
         }
-        Some(Commands::Register { force }) => {
+        ParsedCommand::Register { force } => {
             register_device(config_path, force).await?;
             Ok(None)
         }
-        Some(Commands::Connect(args)) => Ok(Some(args)),
-        None => Ok(Some(ConnectArgs::default())),
+        ParsedCommand::Connect(args) => Ok(Some(args)),
     }
 }
 
@@ -181,4 +290,48 @@ async fn register_masque_profile() -> Result<config::Config> {
     let (priv_key_der, pub_key_der) = register::generate_ec_keypair()?;
     let enrolled = register::enroll_key(&account, &pub_key_der, None).await?;
     config::Config::from_account_data(&enrolled, &account.token, &priv_key_der)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn cli_parses_flags_and_rejects_invalid() {
+        let cmd = parse_cli_args_from(&s(&[
+            "connect",
+            "--h2",
+            "--wg-conf=test.conf",
+            "--h3",
+            "--sni",
+            "chatgpt.com",
+            "--mtu=1280",
+            "-e",
+            "[2606:4700:103::2]:443",
+            "--insecure",
+        ]))
+        .unwrap();
+        match cmd {
+            ParsedCommand::Connect(c) => {
+                assert!(c.h2 && c.h3 && c.insecure);
+                assert_eq!(c.sni.as_deref(), Some("chatgpt.com"));
+                assert_eq!(c.mtu, Some(1280));
+                assert_eq!(c.endpoint.as_deref(), Some("[2606:4700:103::2]:443"));
+                assert_eq!(c.wg_conf.as_deref(), Some("test.conf"));
+            }
+            _ => panic!("expected Connect"),
+        }
+
+        assert!(matches!(
+            parse_cli_args_from(&s(&["register", "--force"])).unwrap(),
+            ParsedCommand::Register { force: true }
+        ));
+        assert!(parse_cli_args_from(&s(&["connect", "--unknown-flag"])).is_err());
+        assert!(parse_cli_args_from(&s(&["connect", "--mtu", "abc"])).is_err());
+        assert!(parse_cli_args_from(&s(&["connect", "-e"])).is_err());
+    }
 }

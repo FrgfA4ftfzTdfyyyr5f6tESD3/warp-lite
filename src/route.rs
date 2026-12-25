@@ -1,7 +1,31 @@
 use std::net::IpAddr;
 
 #[cfg(target_os = "windows")]
-use ipnet::IpNet;
+#[derive(Clone, Copy)]
+enum CidrNet {
+    V4(std::net::Ipv4Addr, u8),
+    V6(std::net::Ipv6Addr, u8),
+}
+
+#[cfg(target_os = "windows")]
+impl CidrNet {
+    fn from_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => Self::V4(v4, 32),
+            IpAddr::V6(v6) => Self::V6(v6, 128),
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        let (addr_str, prefix_str) = raw.split_once('/')?;
+        let prefix: u8 = prefix_str.trim().parse().ok()?;
+        match addr_str.trim().parse::<IpAddr>().ok()? {
+            IpAddr::V4(v4) if prefix <= 32 => Some(Self::V4(v4, prefix)),
+            IpAddr::V6(v6) if prefix <= 128 => Some(Self::V6(v6, prefix)),
+            _ => None,
+        }
+    }
+}
 #[cfg(target_os = "windows")]
 use std::process::Command;
 #[cfg(target_os = "windows")]
@@ -115,17 +139,17 @@ impl RouteGuard {
                 Ok(())
             };
 
-        add_bypass_net(IpNet::from(endpoint_ip), &gw_v4, gw_v6.as_ref(), &mut run_and_track)?;
+        add_bypass_net(CidrNet::from_ip(endpoint_ip), &gw_v4, gw_v6.as_ref(), &mut run_and_track)?;
 
         for entry in exclude_list {
             let s = entry.trim();
             if s.is_empty() {
                 continue;
             }
-            if let Ok(net) = s.parse::<IpNet>() {
+            if let Some(net) = CidrNet::parse(s) {
                 add_bypass_net(net, &gw_v4, gw_v6.as_ref(), &mut run_and_track)?;
             } else if let Ok(ip) = s.parse::<IpAddr>() {
-                add_bypass_net(IpNet::from(ip), &gw_v4, gw_v6.as_ref(), &mut run_and_track)?;
+                add_bypass_net(CidrNet::from_ip(ip), &gw_v4, gw_v6.as_ref(), &mut run_and_track)?;
             } else {
                 eprintln!("[ROUTE] Warning: invalid exclude entry ignored: {}", s);
             }
@@ -300,7 +324,7 @@ fn strs(items: &[&str]) -> Vec<String> {
 /// Adds an IPv4 or IPv6 bypass route via the original physical gateway and records its undo command.
 #[cfg(target_os = "windows")]
 fn add_bypass_net<F>(
-    net: IpNet,
+    net: CidrNet,
     gw_v4: &str,
     gw_v6: Option<&(String, String)>,
     run_and_track: &mut F,
@@ -309,18 +333,31 @@ where
     F: FnMut(&str, Vec<String>, Vec<String>) -> Result<(), String>,
 {
     match net {
-        IpNet::V4(v4) => {
-            let addr = v4.network().to_string();
-            let mask = v4.netmask().to_string();
+        CidrNet::V4(ip, prefix) => {
+            let mask_bits: u32 = if prefix == 0 {
+                0
+            } else {
+                !0u32 << (32 - prefix)
+            };
+            let net_ip = std::net::Ipv4Addr::from(u32::from(ip) & mask_bits);
+            let mask_ip = std::net::Ipv4Addr::from(mask_bits);
+            let addr = net_ip.to_string();
+            let mask = mask_ip.to_string();
             run_and_track(
-                &format!("Bypass IPv4 {v4}"),
+                &format!("Bypass IPv4 {addr}/{prefix}"),
                 strs(&["route", "add", &addr, "mask", &mask, gw_v4, "metric", "1"]),
                 strs(&["route", "delete", &addr, "mask", &mask]),
             )
         }
-        IpNet::V6(v6) => {
+        CidrNet::V6(ip, prefix) => {
             if let Some((iface, nh)) = gw_v6 {
-                let prefix = v6.to_string();
+                let mask_bits: u128 = if prefix == 0 {
+                    0
+                } else {
+                    !0u128 << (128 - prefix)
+                };
+                let net_ip = std::net::Ipv6Addr::from(u128::from(ip) & mask_bits);
+                let prefix = format!("{net_ip}/{prefix}");
                 let iface_arg = format!("interface={iface}");
                 let nh_arg = format!("nexthop={nh}");
                 for store in ["store=persistent", "store=active"] {

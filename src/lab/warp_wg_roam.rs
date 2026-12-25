@@ -1,11 +1,10 @@
-use anyhow::{Context, anyhow, bail};
+use crate::error::{Context, Result};
+use crate::{anyhow, bail};
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use futures::{SinkExt, StreamExt};
-use netstack_smoltcp::StackBuilder;
-use rand::Rng;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::{cli, config, tls, wireguard};
@@ -25,7 +24,8 @@ pub async fn run_warp_wg_roam_over_h2_chain(
     args: &cli::ConnectArgs,
     wg_conf_path: &Path,
     pq_enabled: bool,
-) -> anyhow::Result<()> {
+    cover: Option<Arc<crate::cover::CoverReplay>>,
+) -> Result<()> {
     let raw_warp_mtu = args.mtu.unwrap_or(ROAM_WARP_MTU_MIN);
     if !(ROAM_WARP_MTU_MIN..=ROAM_WARP_MTU_MAX).contains(&raw_warp_mtu) {
         bail!(
@@ -80,7 +80,7 @@ pub async fn run_warp_wg_roam_over_h2_chain(
     );
     tokio::time::sleep(std::time::Duration::from_secs(super::INTER_TUNNEL_SETTLE_SECS)).await;
 
-    let wg2_local_port: u16 = rand::thread_rng().gen_range(49152..=65535);
+    let wg2_local_port: u16 = crate::util::rand_u16_range(49152, 65535);
     let wg2_local_addr = match wg2_profile.endpoint.ip() {
         IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(h2_v4), wg2_local_port),
         IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(h2_v6), wg2_local_port),
@@ -133,18 +133,11 @@ pub async fn run_warp_wg_roam_over_h2_chain(
             .map(IpAddr::V6)
             .context("Tunnel 2 .conf has no IPv6 Address, cannot reach IPv6 WARP endpoint")?,
     };
-    let warp_local_port: u16 = rand::thread_rng().gen_range(49152..=65535);
+    let warp_local_port: u16 = crate::util::rand_u16_range(49152, 65535);
     let warp_local_addr = SocketAddr::new(warp_local_ip, warp_local_port);
 
-    let (stack2, _runner2, udp2_opt, _tcp2) = StackBuilder::default()
-        .enable_udp(true)
-        .mtu(CHAIN_WG2_MTU)
-        .build()
-        .context("failed to build netstack-smoltcp #2 for Tunnel 2")?;
-    let (mut stack2_sink, mut stack2_stream) = stack2.split();
-    let (mut udp2_read, mut udp2_write) = udp2_opt
-        .context("netstack #2 did not return UdpSocket")?
-        .split();
+    let (udp2_write, mut udp2_out_rx) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr)>(1024);
+    let (udp2_in_tx, mut udp2_read) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr)>(1024);
 
     let (stop_tx, mut stop_rx) = mpsc::channel::<()>(1);
     let wg2_endpoint = wg2_profile.endpoint;
@@ -168,8 +161,9 @@ pub async fn run_warp_wg_roam_over_h2_chain(
                         break;
                     }
                 }
-                maybe_ip = stack2_stream.next() => {
-                    let Some(Ok(ip_pkt)) = maybe_ip else { break; };
+                maybe_out = udp2_out_rx.recv() => {
+                    let Some((pkt, src, dst)) = maybe_out else { break; };
+                    let Ok(ip_pkt) = crate::net_raw::build_udp_packet(src, dst, &pkt) else { continue; };
                     match wg2_tunn.encapsulate(&ip_pkt, &mut wg2_encap) {
                         TunnResult::WriteToNetwork(out) => {
                             if h2_transport.udp_write.send((out.to_vec(), wg2_local_addr, wg2_endpoint)).await.is_err() {
@@ -182,12 +176,14 @@ pub async fn run_warp_wg_roam_over_h2_chain(
                         _ => {}
                     }
                 }
-                maybe_udp = h2_transport.udp_read.next() => {
+                maybe_udp = h2_transport.udp_read.recv() => {
                     let Some((payload, _src, _dst)) = maybe_udp else { break; };
                     match wg2_tunn.decapsulate(None, &payload, &mut wg2_decap) {
                         TunnResult::WriteToTunnelV4(ip_pkt, _) | TunnResult::WriteToTunnelV6(ip_pkt, _) => {
-                            if stack2_sink.send(ip_pkt.to_vec()).await.is_err() {
-                                break;
+                            if let Some(parsed) = crate::net_raw::parse_udp_packet(ip_pkt) {
+                                if udp2_in_tx.send((parsed.payload.to_vec(), parsed.src, parsed.dst)).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                         TunnResult::WriteToNetwork(reply) => {
@@ -251,7 +247,7 @@ pub async fn run_warp_wg_roam_over_h2_chain(
                             .map_err(|e| anyhow!("failed to send WARP timer packet over Tunnel 2: {e}"))?;
                     }
                 }
-                maybe_udp = udp2_read.next() => {
+                maybe_udp = udp2_read.recv() => {
                     let Some((mut payload, _src, _dst)) = maybe_udp else {
                         bail!("Tunnel 2 UDP stream closed during WARP handshake");
                     };
@@ -269,13 +265,13 @@ pub async fn run_warp_wg_roam_over_h2_chain(
                                 let framed = super::frame_warp_0xc0_tx(q, session_tag, false);
                                 let _ = udp2_write.send((framed, warp_local_addr, warp_profile.endpoint)).await;
                             }
-                            return Ok::<(), anyhow::Error>(());
+                            return Ok::<(), crate::error::Error>(());
                         }
                         TunnResult::WriteToTunnelV4(_, _)
                         | TunnResult::WriteToTunnelV6(_, _)
                         | TunnResult::Done => {
                             if warp_tunn.stats().0.is_some() {
-                                return Ok::<(), anyhow::Error>(());
+                                return Ok::<(), crate::error::Error>(());
                             }
                         }
                         TunnResult::Err(err) => {
@@ -295,21 +291,53 @@ pub async fn run_warp_wg_roam_over_h2_chain(
         super::POST_HANDSHAKE_SETTLE_SECS,
         warp_profile.endpoint
     );
-    tokio::time::sleep(std::time::Duration::from_secs(super::POST_HANDSHAKE_SETTLE_SECS)).await;
-
     let udp =
         crate::build_connected_udp_socket(warp_profile.endpoint, super::WG_UDP_BUFFER_BYTES)
             .await?;
-    if let TunnResult::WriteToNetwork(keepalive) = warp_tunn.encapsulate(&[], &mut encap_buf) {
-        let framed = super::frame_warp_0xc0_tx(keepalive, session_tag, false);
-        let _ = udp.send(&framed).await;
-    }
+
+    let settle = tokio::time::sleep(std::time::Duration::from_secs(
+        super::POST_HANDSHAKE_SETTLE_SECS,
+    ));
+    let prewarm = async {
+        if let Some(ref replay) = cover {
+            crate::cover::send_lead_in(&udp, replay, "WARP-ROAM-LAB").await
+        } else {
+            Ok(())
+        }
+    };
+    let (_, prewarm_res) = tokio::join!(settle, prewarm);
+    prewarm_res?;
+
+    let sent_probe_len = match warp_tunn.encapsulate(&[], &mut encap_buf) {
+        TunnResult::WriteToNetwork(keepalive) => {
+            let framed = super::frame_warp_0xc0_tx(keepalive, session_tag, false);
+            let _ = udp.send(&framed).await;
+            framed.len()
+        }
+        _ => {
+            let src_v4: Ipv4Addr = warp_profile
+                .ipv4
+                .as_deref()
+                .and_then(|s| s.split('/').next()?.trim().parse::<Ipv4Addr>().ok())
+                .unwrap_or(Ipv4Addr::new(172, 16, 0, 2));
+            let ping = super::build_roam_icmp_probe(src_v4);
+            if let TunnResult::WriteToNetwork(out) = warp_tunn.encapsulate(&ping, &mut encap_buf) {
+                let framed = super::frame_warp_0xc0_tx(out, session_tag, false);
+                let _ = udp.send(&framed).await;
+                framed.len()
+            } else {
+                0
+            }
+        }
+    };
 
     let _ = stop_tx.send(()).await;
     drop(udp2_write);
     drop(udp2_read);
     wg2_bridge_task.abort();
-    println!("[WARP-ROAM-LAB] Sent roaming keepalive on direct socket; Tunnel 1 (H2) & Tunnel 2 (WG) closed.");
+    println!(
+        "[WARP-ROAM-LAB] Sent roaming 0xC4 probe ({sent_probe_len}B, tag={session_tag:02x?}) on direct socket; Tunnel 1 (H2) & Tunnel 2 (WG) closed."
+    );
 
     super::run_direct_roam_loop(
         "WARP-ROAM-LAB",

@@ -3,11 +3,9 @@ pub mod warp_h3_migrate;
 pub mod warp_wg_roam;
 pub mod wg_roam;
 
-use anyhow::{Context, anyhow, bail};
+use crate::error::{Context, Error, Result};
+use crate::{anyhow, bail};
 use boringtun::noise::{Tunn, TunnResult};
-use futures::{SinkExt, StreamExt};
-use netstack_smoltcp::StackBuilder;
-use rand::{Rng, RngCore};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -32,10 +30,10 @@ const WG_COOKIE_REPLY_LEN: usize = 64;
 const WG_INIT_TAIL_MIN: usize = 80;
 const WG_INIT_TAIL_MAX: usize = 260;
 
-/// Holds the active in-memory `H2 -> netstack-smoltcp` UDP transport tasks.
+/// Holds the active in-memory `H2 -> net_raw` UDP transport tasks.
 pub(crate) struct H2NetstackTransport {
-    pub udp_read: netstack_smoltcp::udp::ReadHalf,
-    pub udp_write: netstack_smoltcp::udp::WriteHalf,
+    pub udp_read: mpsc::Receiver<(Vec<u8>, SocketAddr, SocketAddr)>,
+    pub udp_write: mpsc::Sender<(Vec<u8>, SocketAddr, SocketAddr)>,
     h2_task: JoinHandle<()>,
     stack_in_task: JoinHandle<()>,
     stack_out_task: JoinHandle<()>,
@@ -60,9 +58,9 @@ pub(crate) async fn open_h2_netstack_with_mtu(
     args: &cli::ConnectArgs,
     pq_enabled: bool,
     mtu: usize,
-) -> anyhow::Result<H2NetstackTransport> {
-    let client_cert_der = crate::read_first_pem_der(tls_material.cert_pem_file.path())?;
-    let client_key_der = crate::read_first_pem_der(tls_material.key_pem_file.path())?;
+) -> Result<H2NetstackTransport> {
+    let client_cert_der = &tls_material.cert_der;
+    let client_key_der = &tls_material.key_der;
     let expected_spki_der = if args.insecure {
         Vec::new()
     } else {
@@ -113,6 +111,8 @@ pub(crate) async fn open_h2_netstack_with_mtu(
 
     let (tx_to_h2, rx_from_stack) = mpsc::channel::<Vec<u8>>(1024);
     let (tx_to_stack, mut rx_from_h2) = mpsc::channel::<Vec<u8>>(1024);
+    let (udp_in_tx, udp_read) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr)>(1024);
+    let (udp_write, mut udp_out_rx) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr)>(1024);
 
     let h2_task = tokio::spawn(async move {
         if let Err(err) = masque_h2::run_h2_io(h2_tunnel, rx_from_stack, tx_to_stack).await {
@@ -120,45 +120,36 @@ pub(crate) async fn open_h2_netstack_with_mtu(
         }
     });
 
-    let (stack, _runner, udp_opt, _tcp) = StackBuilder::default()
-        .enable_udp(true)
-        .mtu(mtu)
-        .build()
-        .context("failed to build netstack-smoltcp UDP stack")?;
-    let (mut stack_sink, mut stack_stream) = stack.split();
-    let (udp_read, udp_write) = udp_opt
-        .context("netstack-smoltcp did not return UdpSocket")?
-        .split();
-
     let stack_in_task = tokio::spawn(async move {
         while let Some(pkt) = rx_from_h2.recv().await {
-            let ip_pkt = crate::datagram::unwrap_context_only(&pkt)
-                .unwrap_or(&pkt)
-                .to_vec();
-            if let Err(err) = stack_sink.send(ip_pkt).await {
-                eprintln!("[LAB][STACK] inbound send error: {err}");
-                break;
-            }
-        }
-    });
-    let stack_out_task = tokio::spawn(async move {
-        while let Some(res) = stack_stream.next().await {
-            match res {
-                Ok(pkt) => {
-                    if tx_to_h2.send(pkt).await.is_err() {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    eprintln!("[LAB][STACK] stream error: {err}");
+            let ip_pkt = crate::datagram::unwrap_context_only(&pkt).unwrap_or(&pkt);
+            if let Some(parsed) = crate::net_raw::parse_udp_packet(ip_pkt) {
+                if udp_in_tx
+                    .send((parsed.payload.to_vec(), parsed.src, parsed.dst))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
         }
     });
+    let stack_out_task = tokio::spawn(async move {
+        while let Some((payload, src, dst)) = udp_out_rx.recv().await {
+            match crate::net_raw::build_udp_packet(src, dst, &payload) {
+                Ok(ip_pkt) => {
+                    if tx_to_h2.send(ip_pkt).await.is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[LAB][RAW-UDP] build_udp_packet error: {err}");
+                }
+            }
+        }
+    });
 
-    // Ensure `cfg` is referenced cleanly if needed by callers.
-    let _ = cfg;
+    let _ = (cfg, mtu);
 
     Ok(H2NetstackTransport {
         udp_read,
@@ -178,7 +169,7 @@ pub(crate) async fn open_h2_netstack(
     tls_material: &tls::TlsMaterial,
     args: &cli::ConnectArgs,
     pq_enabled: bool,
-) -> anyhow::Result<H2NetstackTransport> {
+) -> Result<H2NetstackTransport> {
     open_h2_netstack_with_mtu(
         h2_remote_addr,
         sni,
@@ -192,16 +183,16 @@ pub(crate) async fn open_h2_netstack(
     .await
 }
 
-/// Performs a WireGuard handshake over the `netstack-smoltcp` virtual UDP socket.
+/// Performs a WireGuard handshake over the in-memory raw UDP channel.
 pub(crate) async fn handshake_wg_over_netstack(
     tunn: &mut Tunn,
-    udp_read: &mut netstack_smoltcp::udp::ReadHalf,
-    udp_write: &mut netstack_smoltcp::udp::WriteHalf,
+    udp_read: &mut mpsc::Receiver<(Vec<u8>, SocketAddr, SocketAddr)>,
+    udp_write: &mut mpsc::Sender<(Vec<u8>, SocketAddr, SocketAddr)>,
     local_udp_addr: SocketAddr,
     remote_udp_addr: SocketAddr,
     encap_buf: &mut [u8],
     decap_buf: &mut [u8],
-) -> anyhow::Result<()> {
+) -> Result<()> {
     match tunn.format_handshake_initiation(encap_buf, false) {
         TunnResult::WriteToNetwork(pkt) => {
             udp_write
@@ -228,7 +219,7 @@ pub(crate) async fn handshake_wg_over_netstack(
                         encap_buf,
                     ).await?;
                 }
-                maybe_udp = udp_read.next() => {
+                maybe_udp = udp_read.recv() => {
                     let Some((payload, _src, _dst)) = maybe_udp else {
                         bail!("netstack UDP stream closed during WG handshake");
                     };
@@ -245,13 +236,13 @@ pub(crate) async fn handshake_wg_over_netstack(
                                 remote_udp_addr,
                                 decap_buf,
                             ).await;
-                            return Ok::<(), anyhow::Error>(());
+                            return Ok::<(), Error>(());
                         }
                         TunnResult::WriteToTunnelV4(_, _)
                         | TunnResult::WriteToTunnelV6(_, _)
                         | TunnResult::Done => {
                             if tunn.stats().0.is_some() {
-                                return Ok::<(), anyhow::Error>(());
+                                return Ok::<(), Error>(());
                             }
                         }
                         TunnResult::Err(err) => {
@@ -270,11 +261,11 @@ pub(crate) async fn handshake_wg_over_netstack(
 
 pub(crate) async fn flush_netstack_wg_timers(
     tunn: &mut Tunn,
-    udp_write: &mut netstack_smoltcp::udp::WriteHalf,
+    udp_write: &mut mpsc::Sender<(Vec<u8>, SocketAddr, SocketAddr)>,
     local: SocketAddr,
     remote: SocketAddr,
     encap_buf: &mut [u8],
-) -> anyhow::Result<()> {
+) -> Result<()> {
     match tunn.update_timers(encap_buf) {
         TunnResult::WriteToNetwork(pkt) => {
             udp_write
@@ -290,7 +281,7 @@ pub(crate) async fn flush_netstack_wg_timers(
 
 pub(crate) async fn drain_netstack_wg_queue(
     tunn: &mut Tunn,
-    udp_write: &mut netstack_smoltcp::udp::WriteHalf,
+    udp_write: &mut mpsc::Sender<(Vec<u8>, SocketAddr, SocketAddr)>,
     local: SocketAddr,
     remote: SocketAddr,
     decap_buf: &mut [u8],
@@ -311,7 +302,7 @@ pub(crate) fn frame_warp_0xc0_tx(pkt: &mut [u8], session_tag: [u8; 4], log_init:
     let orig_type = pkt.first().copied().unwrap_or(0);
     if pkt.len() >= 8 {
         if pkt.len() == WG_HANDSHAKE_INIT_LEN && orig_type == 1 {
-            let tail_len = rand::thread_rng().gen_range(WG_INIT_TAIL_MIN..=WG_INIT_TAIL_MAX);
+            let tail_len = crate::util::rand_range_usize(WG_INIT_TAIL_MIN, WG_INIT_TAIL_MAX);
             let total_len = WG_HANDSHAKE_INIT_LEN + tail_len;
             let mut framed = vec![0u8; total_len];
             framed[..WG_HANDSHAKE_INIT_LEN].copy_from_slice(pkt);
@@ -319,9 +310,9 @@ pub(crate) fn frame_warp_0xc0_tx(pkt: &mut [u8], session_tag: [u8; 4], log_init:
             framed[7] = framed[4];
             framed[1..5].copy_from_slice(&session_tag);
             if framed[132..148] == [0u8; 16] {
-                rand::thread_rng().fill_bytes(&mut framed[132..148]);
+                crate::util::rand_bytes(&mut framed[132..148]);
             }
-            rand::thread_rng().fill_bytes(&mut framed[WG_HANDSHAKE_INIT_LEN..total_len]);
+            crate::util::rand_bytes(&mut framed[WG_HANDSHAKE_INIT_LEN..total_len]);
             if log_init {
                 println!(
                     "[WARP-ROAM-LAB] Sent WARP-0xC0 init ({}B, tag={:02x?})",
@@ -378,7 +369,7 @@ pub(crate) async fn run_direct_roam_loop(
     mtu: u16,
     exclude_ips: &[String],
     mut session_tag: Option<[u8; 4]>,
-) -> anyhow::Result<()> {
+) -> Result<()> {
     let tun = Arc::new(tun_dev::create_tun_device_with_mtu(ipv4, ipv6, mtu)?);
     let _route_guard =
         route::RouteGuard::apply_with_fw("warp0", endpoint.ip(), exclude_ips, Some(0))
@@ -509,4 +500,9 @@ pub(crate) async fn run_direct_roam_loop(
     drop(_route_guard);
     drop(tun);
     Ok(())
+}
+
+/// Builds a minimal IPv4 ICMP Echo Request packet to `1.1.1.1` for forcing a guaranteed Type 4 roaming probe.
+pub(crate) fn build_roam_icmp_probe(src_v4: std::net::Ipv4Addr) -> Vec<u8> {
+    crate::net_raw::build_icmpv4_echo(src_v4, std::net::Ipv4Addr::new(1, 1, 1, 1), 0x4d4c, 1, b"roam")
 }

@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, bail};
+use crate::error::{Context, Result};
+use crate::bail;
 #[cfg(unix)]
 use std::os::unix::io::RawFd;
 use tun_rs::{AsyncDevice, DeviceBuilder};

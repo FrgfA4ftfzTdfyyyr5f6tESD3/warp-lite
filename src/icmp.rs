@@ -1,62 +1,12 @@
-use etherparse::icmpv4::DestUnreachableHeader;
-use etherparse::{Icmpv4Type, Icmpv6Type, IpSlice, PacketBuilder};
-
-const MAX_ICMPV6_PAYLOAD_LEN: usize = 1232;
+use crate::net_raw;
 
 /// Composes an ICMP "Packet Too Big" or "Fragmentation Needed" packet for an oversized IP packet.
 pub fn compose_icmp_too_large(original: &[u8], mtu: u16) -> Option<Vec<u8>> {
-    match IpSlice::from_slice(original).ok()? {
-        IpSlice::Ipv4(ipv4) => {
-            let hdr = ipv4.header();
-            let ihl_len = usize::from(hdr.ihl()) * 4;
-            compose_icmpv4_too_large(original, hdr.source(), hdr.destination(), ihl_len, mtu)
-        }
-        IpSlice::Ipv6(ipv6) => {
-            let hdr = ipv6.header();
-            compose_icmpv6_too_large(original, hdr.source(), hdr.destination(), mtu)
-        }
+    match original.first()? >> 4 {
+        4 => net_raw::build_icmpv4_too_large(original, mtu),
+        6 => net_raw::build_icmpv6_too_large(original, mtu),
+        _ => None,
     }
-}
-
-/// Builds an ICMPv4 Destination Unreachable (Fragmentation Needed) response with swapped addresses.
-fn compose_icmpv4_too_large(
-    original: &[u8],
-    orig_src: [u8; 4],
-    orig_dst: [u8; 4],
-    ihl_len: usize,
-    mtu: u16,
-) -> Option<Vec<u8>> {
-    let icmp_payload_len = (ihl_len + 8).min(original.len());
-    let icmp_data = &original[..icmp_payload_len];
-
-    let builder = PacketBuilder::ipv4(orig_dst, orig_src, 64).icmpv4(
-        Icmpv4Type::DestinationUnreachable(DestUnreachableHeader::FragmentationNeeded {
-            next_hop_mtu: mtu,
-        }),
-    );
-
-    let mut pkt = Vec::with_capacity(builder.size(icmp_data.len()));
-    builder.write(&mut pkt, icmp_data).ok()?;
-    Some(pkt)
-}
-
-/// Builds an ICMPv6 Packet Too Big response capped to the minimum IPv6 MTU with swapped addresses.
-fn compose_icmpv6_too_large(
-    original: &[u8],
-    orig_src: [u8; 16],
-    orig_dst: [u8; 16],
-    mtu: u16,
-) -> Option<Vec<u8>> {
-    let icmp_payload_len = original.len().min(MAX_ICMPV6_PAYLOAD_LEN);
-    let icmp_data = &original[..icmp_payload_len];
-
-    let builder = PacketBuilder::ipv6(orig_dst, orig_src, 64).icmpv6(Icmpv6Type::PacketTooBig {
-        mtu: u32::from(mtu),
-    });
-
-    let mut pkt = Vec::with_capacity(builder.size(icmp_data.len()));
-    builder.write(&mut pkt, icmp_data).ok()?;
-    Some(pkt)
 }
 
 #[cfg(test)]
@@ -66,15 +16,18 @@ mod tests {
     const IPV4_HEADER_LEN: usize = 20;
     const IPV6_HEADER_LEN: usize = 40;
     const ICMP_HEADER_LEN: usize = 8;
+    const MAX_ICMPV6_PAYLOAD_LEN: usize = 1232;
 
     fn make_ipv4_packet(total_len: usize, src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
         let payload_len = total_len.saturating_sub(IPV4_HEADER_LEN);
         if payload_len >= 8 {
-            let builder = PacketBuilder::ipv4(src, dst, 64).udp(1234, 5678);
-            let udp_payload = vec![0u8; payload_len - 8];
-            let mut pkt = Vec::with_capacity(builder.size(udp_payload.len()));
-            builder.write(&mut pkt, &udp_payload).unwrap();
-            pkt
+            net_raw::build_udp_ipv4(
+                std::net::Ipv4Addr::from(src),
+                1234,
+                std::net::Ipv4Addr::from(dst),
+                5678,
+                &vec![0u8; payload_len - 8],
+            )
         } else {
             let mut pkt = vec![0u8; total_len];
             pkt[0] = 0x45;
@@ -90,11 +43,13 @@ mod tests {
     fn make_ipv6_packet(total_len: usize, src: [u8; 16], dst: [u8; 16]) -> Vec<u8> {
         let payload_len = total_len.saturating_sub(IPV6_HEADER_LEN);
         if payload_len >= 8 {
-            let builder = PacketBuilder::ipv6(src, dst, 64).udp(1234, 5678);
-            let udp_payload = vec![0u8; payload_len - 8];
-            let mut pkt = Vec::with_capacity(builder.size(udp_payload.len()));
-            builder.write(&mut pkt, &udp_payload).unwrap();
-            pkt
+            net_raw::build_udp_ipv6(
+                std::net::Ipv6Addr::from(src),
+                1234,
+                std::net::Ipv6Addr::from(dst),
+                5678,
+                &vec![0u8; payload_len - 8],
+            )
         } else {
             let mut pkt = vec![0u8; total_len];
             pkt[0] = 0x60;

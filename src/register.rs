@@ -1,18 +1,17 @@
-use anyhow::{bail, Context, Result};
-use base64::Engine;
-use p256::ecdsa::SigningKey;
-use p256::pkcs8::{EncodePrivateKey, EncodePublicKey};
-use rand::RngCore;
-use reqwest::header::{HeaderMap, HeaderValue};
-use serde::{Deserialize, Serialize};
-use x25519_dalek::{PublicKey, StaticSecret};
+use crate::error::{Context, Result};
+use crate::json::JsonValue;
+use crate::{anyhow, bail};
+use boring::ssl::{SslConnector, SslMethod};
+use boringtun::x25519::{PublicKey, StaticSecret};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
-const API_URL: &str = "https://api.cloudflareclient.com";
+const API_HOST: &str = "api.cloudflareclient.com";
+const API_PORT: u16 = 443;
 const API_VERSION: &str = "v0a4471";
 const DEFAULT_USER_AGENT: &str = "WARP for Android";
 const CF_CLIENT_VERSION: &str = "a-6.35-4471";
 
-#[derive(Serialize)]
 struct Registration {
     key: String,
     install_id: String,
@@ -26,70 +25,162 @@ struct Registration {
     locale: String,
 }
 
-#[derive(Serialize)]
+impl Registration {
+    fn to_json_string(&self) -> String {
+        JsonValue::Object(vec![
+            ("key".into(), JsonValue::String(self.key.clone())),
+            ("install_id".into(), JsonValue::String(self.install_id.clone())),
+            ("fcm_token".into(), JsonValue::String(self.fcm_token.clone())),
+            ("tos".into(), JsonValue::String(self.tos.clone())),
+            ("model".into(), JsonValue::String(self.model.clone())),
+            ("serial_number".into(), JsonValue::String(self.serial_number.clone())),
+            ("os_version".into(), JsonValue::String(self.os_version.clone())),
+            ("key_type".into(), JsonValue::String(self.key_type.clone())),
+            ("tunnel_type".into(), JsonValue::String(self.tunnel_type.clone())),
+            ("locale".into(), JsonValue::String(self.locale.clone())),
+        ])
+        .to_string_compact()
+    }
+}
+
 struct DeviceUpdate {
     key: String,
     key_type: String,
     tunnel_type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+impl DeviceUpdate {
+    fn to_json_string(&self) -> String {
+        let mut fields = vec![
+            ("key".into(), JsonValue::String(self.key.clone())),
+            ("key_type".into(), JsonValue::String(self.key_type.clone())),
+            ("tunnel_type".into(), JsonValue::String(self.tunnel_type.clone())),
+        ];
+        if let Some(name) = &self.name {
+            fields.push(("name".into(), JsonValue::String(name.clone())));
+        }
+        JsonValue::Object(fields).to_string_compact()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct AccountData {
     pub id: String,
-    #[serde(default)]
     pub token: String,
     pub account: Account,
     pub config: WarpConfig,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct Account {
     #[allow(dead_code)]
     pub id: String,
     pub license: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct WarpConfig {
     pub peers: Vec<Peer>,
     pub interface: Interface,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct Peer {
     pub public_key: String,
     pub endpoint: Endpoint,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct Endpoint {
     pub v4: String,
     pub v6: String,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct Interface {
     pub addresses: Addresses,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Clone)]
 pub struct Addresses {
     pub v4: String,
     pub v6: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub struct ApiError {
     pub errors: Vec<ErrorInfo>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub struct ErrorInfo {
     #[allow(dead_code)]
     pub code: i64,
     pub message: String,
+}
+
+impl AccountData {
+    fn from_json(v: &JsonValue) -> Result<Self> {
+        let req_str = |obj: &JsonValue, k: &str| {
+            obj.get_str(k)
+                .map(str::to_string)
+                .with_context(|| format!("missing `{k}` in account JSON"))
+        };
+        let acc_obj = v.get("account").context("missing `account`")?;
+        let cfg_obj = v.get("config").context("missing `config`")?;
+        let peers_arr = cfg_obj
+            .get("peers")
+            .and_then(JsonValue::as_array)
+            .context("missing `config.peers`")?;
+        let mut peers = Vec::with_capacity(peers_arr.len());
+        for p in peers_arr {
+            let ep_obj = p.get("endpoint").context("missing `peer.endpoint`")?;
+            peers.push(Peer {
+                public_key: req_str(p, "public_key")?,
+                endpoint: Endpoint {
+                    v4: req_str(ep_obj, "v4")?,
+                    v6: req_str(ep_obj, "v6")?,
+                },
+            });
+        }
+        let iface_obj = cfg_obj.get("interface").context("missing `config.interface`")?;
+        let addr_obj = iface_obj
+            .get("addresses")
+            .context("missing `config.interface.addresses`")?;
+
+        Ok(Self {
+            id: req_str(v, "id")?,
+            token: v.get_str("token").unwrap_or("").to_string(),
+            account: Account {
+                id: req_str(acc_obj, "id")?,
+                license: acc_obj.get_str("license").map(str::to_string),
+            },
+            config: WarpConfig {
+                peers,
+                interface: Interface {
+                    addresses: Addresses {
+                        v4: req_str(addr_obj, "v4")?,
+                        v6: req_str(addr_obj, "v6")?,
+                    },
+                },
+            },
+        })
+    }
+}
+
+impl ApiError {
+    fn from_json(v: &JsonValue) -> Option<Self> {
+        let arr = v.get("errors")?.as_array()?;
+        let mut errors = Vec::with_capacity(arr.len());
+        for item in arr {
+            errors.push(ErrorInfo {
+                code: item.get("code").and_then(JsonValue::as_i64).unwrap_or(0),
+                message: item.get_str("message")?.to_string(),
+            });
+        }
+        Some(Self { errors })
+    }
 }
 
 /// Registers a new WARP device account with Cloudflare's client API for MASQUE enrollment.
@@ -110,10 +201,12 @@ pub async fn register_wireguard(
 
 /// Generates an X25519 keypair and returns Base64-encoded private and public key strings.
 pub fn generate_wg_keypair() -> (String, String) {
-    let secret = StaticSecret::random_from_rng(rand::thread_rng());
+    let mut secret_bytes = [0u8; 32];
+    crate::util::rand_bytes(&mut secret_bytes);
+    let secret = StaticSecret::from(secret_bytes);
     let public = PublicKey::from(&secret);
-    let priv_b64 = base64::engine::general_purpose::STANDARD.encode(secret.to_bytes());
-    let pub_b64 = base64::engine::general_purpose::STANDARD.encode(public.as_bytes());
+    let priv_b64 = crate::util::b64_encode(&secret.to_bytes());
+    let pub_b64 = crate::util::b64_encode(public.as_bytes());
     (priv_b64, pub_b64)
 }
 
@@ -124,7 +217,6 @@ async fn register_device(
     wg_pubkey_b64: &str,
     jwt: Option<&str>,
 ) -> Result<AccountData> {
-    let client = build_http_client()?;
     let reg = Registration {
         key: wg_pubkey_b64.to_string(),
         install_id: String::new(),
@@ -138,31 +230,32 @@ async fn register_device(
         locale: locale.to_string(),
     };
 
-    let url = format!("{API_URL}/{API_VERSION}/reg");
-    let mut req = client.post(&url).json(&reg);
+    let body = reg.to_json_string();
+    let path = format!("/{API_VERSION}/reg");
+    let mut extra = Vec::new();
     if let Some(jwt) = jwt {
-        req = req.header("CF-Access-Jwt-Assertion", jwt);
+        extra.push(("CF-Access-Jwt-Assertion", jwt));
     }
 
-    let resp = req.send().await.context("registration request failed")?;
-    parse_account_response(resp, "registration").await
+    let (status, resp_body) = send_cf_json_request("POST", &path, &body, &extra)
+        .await
+        .context("registration request failed")?;
+    parse_account_response(status, &resp_body, "registration")
 }
 
 /// Generates a P-256 ECDSA keypair and returns PKCS#8 private DER and SPKI public DER bytes.
 pub fn generate_ec_keypair() -> Result<(Vec<u8>, Vec<u8>)> {
-    let signing_key = SigningKey::random(&mut rand::thread_rng());
-    let priv_key_der = signing_key
-        .to_pkcs8_der()
-        .context("failed to encode private key to DER")?;
-    let pub_key_spki = signing_key
-        .verifying_key()
-        .to_public_key_der()
-        .context("failed to encode public key to DER")?;
-
-    Ok((
-        priv_key_der.as_bytes().to_vec(),
-        pub_key_spki.as_bytes().to_vec(),
-    ))
+    let group = boring::ec::EcGroup::from_curve_name(boring::nid::Nid::X9_62_PRIME256V1)
+        .context("failed to select P-256 curve")?;
+    let ec_key = boring::ec::EcKey::generate(&group).context("failed to generate P-256 key")?;
+    let pkey = boring::pkey::PKey::from_ec_key(ec_key).context("failed to wrap P-256 key")?;
+    let priv_key_der = pkey
+        .private_key_to_der_pkcs8()
+        .context("failed to encode private key to PKCS#8 DER")?;
+    let pub_key_spki = pkey
+        .public_key_to_der()
+        .context("failed to encode public key to SPKI DER")?;
+    Ok((priv_key_der, pub_key_spki))
 }
 
 /// Enrolls a P-256 public key on an existing WARP account for MASQUE tunneling.
@@ -171,80 +264,227 @@ pub async fn enroll_key(
     pub_key_der: &[u8],
     device_name: Option<&str>,
 ) -> Result<AccountData> {
-    let client = build_http_client()?;
     let update = DeviceUpdate {
-        key: base64::engine::general_purpose::STANDARD.encode(pub_key_der),
+        key: crate::util::b64_encode(pub_key_der),
         key_type: "secp256r1".to_string(),
         tunnel_type: "masque".to_string(),
         name: device_name.map(String::from),
     };
 
-    let url = format!("{API_URL}/{API_VERSION}/reg/{}", account.id);
-    let resp = client
-        .patch(&url)
-        .header("Authorization", format!("Bearer {}", account.token))
-        .json(&update)
-        .send()
-        .await
-        .context("enrollment request failed")?;
+    let body = update.to_json_string();
+    let path = format!("/{API_VERSION}/reg/{}", account.id);
+    let auth = format!("Bearer {}", account.token);
+    let (status, resp_body) =
+        send_cf_json_request("PATCH", &path, &body, &[("Authorization", &auth)])
+            .await
+            .context("enrollment request failed")?;
 
-    parse_account_response(resp, "enrollment").await
+    parse_account_response(status, &resp_body, "enrollment")
 }
 
-/// Builds an HTTP client preconfigured with Cloudflare WARP API headers.
-fn build_http_client() -> Result<reqwest::Client> {
-    let mut headers = HeaderMap::new();
-    headers.insert("User-Agent", HeaderValue::from_static(DEFAULT_USER_AGENT));
-    headers.insert(
-        "CF-Client-Version",
-        HeaderValue::from_static(CF_CLIENT_VERSION),
-    );
-    headers.insert(
-        "Content-Type",
-        HeaderValue::from_static("application/json; charset=UTF-8"),
-    );
-    headers.insert("Connection", HeaderValue::from_static("Keep-Alive"));
+/// Sends a raw HTTP/1.1 JSON request over `BoringSSL` (`tokio-boring`) and returns `(status_code, body)`.
+async fn send_cf_json_request(
+    method: &str,
+    path: &str,
+    json_body: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, String)> {
+    let tcp = TcpStream::connect((API_HOST, API_PORT))
+        .await
+        .with_context(|| format!("failed to connect to {API_HOST}:{API_PORT}"))?;
 
-    reqwest::Client::builder()
-        .default_headers(headers)
-        .build()
-        .context("failed to build HTTP client")
+    let mut connector = SslConnector::builder(SslMethod::tls())?;
+    #[cfg(windows)]
+    load_windows_root_certs(&mut connector);
+    #[cfg(not(windows))]
+    let _ = connector.set_default_verify_paths();
+    let ssl_cfg = connector.build().configure()?;
+
+    let mut tls = tokio_boring::connect(ssl_cfg, API_HOST, tcp)
+        .await
+        .map_err(|err| anyhow!("TLS handshake with {API_HOST} failed: {err}"))?;
+
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\n\
+         Host: {API_HOST}\r\n\
+         User-Agent: {DEFAULT_USER_AGENT}\r\n\
+         CF-Client-Version: {CF_CLIENT_VERSION}\r\n\
+         Content-Type: application/json; charset=UTF-8\r\n\
+         Accept-Encoding: identity\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n",
+        json_body.len()
+    );
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(json_body);
+
+    tls.write_all(req.as_bytes()).await?;
+    tls.flush().await?;
+
+    let mut raw = Vec::with_capacity(4096);
+    tls.read_to_end(&mut raw).await?;
+
+    let split_pos = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .context("malformed HTTP response (missing header terminator)")?;
+    let head = String::from_utf8_lossy(&raw[..split_pos]);
+    let body_bytes = &raw[split_pos + 4..];
+
+    let status_line = head.lines().next().context("empty HTTP response")?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .with_context(|| format!("invalid HTTP status line: {status_line}"))?;
+
+    let is_chunked = head.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let decoded_bytes = if is_chunked {
+        decode_chunked_body(body_bytes)?
+    } else {
+        body_bytes.to_vec()
+    };
+
+    Ok((status, String::from_utf8_lossy(&decoded_bytes).into_owned()))
+}
+
+fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = std::str::from_utf8(&input[..crlf])
+            .context("invalid chunked header")?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_line, 16)
+            .with_context(|| format!("invalid chunk size '{size_line}'"))?;
+        input = &input[crlf + 2..];
+        if size == 0 {
+            break;
+        }
+        if input.len() < size {
+            bail!("truncated HTTP chunk");
+        }
+        out.extend_from_slice(&input[..size]);
+        input = input.get(size + 2..).unwrap_or(&[]);
+    }
+    Ok(out)
 }
 
 /// Parses a WARP API response into `AccountData` or formats any returned API error.
-async fn parse_account_response(resp: reqwest::Response, action: &str) -> Result<AccountData> {
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if let Ok(api_err) = serde_json::from_str::<ApiError>(&body) {
-            let msgs: Vec<_> = api_err.errors.iter().map(|e| e.message.as_str()).collect();
-            bail!("{action} failed: {status} - {}", msgs.join("; "));
+fn parse_account_response(status: u16, body: &str, action: &str) -> Result<AccountData> {
+    if !(200..300).contains(&status) {
+        if let Ok(val) = JsonValue::parse(body) {
+            if let Some(api_err) = ApiError::from_json(&val) {
+                let msgs: Vec<_> = api_err.errors.iter().map(|e| e.message.as_str()).collect();
+                bail!("{action} failed: HTTP {status} - {}", msgs.join("; "));
+            }
         }
-        bail!("{action} failed: {status} - {body}");
+        bail!("{action} failed: HTTP {status} - {body}");
     }
 
-    resp.json::<AccountData>()
-        .await
-        .with_context(|| format!("failed to parse {action} response"))
+    let val = JsonValue::parse(body).with_context(|| format!("failed to parse {action} JSON"))?;
+    AccountData::from_json(&val).with_context(|| format!("failed to parse {action} response"))
 }
 
 /// Generates a random Base64-encoded 32-byte WireGuard placeholder public key.
 fn random_wg_pubkey() -> String {
     let mut key = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut key);
-    base64::engine::general_purpose::STANDARD.encode(key)
+    crate::util::rand_bytes(&mut key);
+    crate::util::b64_encode(&key)
 }
 
 /// Generates a random 8-byte hex-encoded Android serial number.
 fn random_android_serial() -> String {
     let mut serial = [0u8; 8];
-    rand::thread_rng().fill_bytes(&mut serial);
-    hex::encode(serial)
+    crate::util::rand_bytes(&mut serial);
+    let mut out = String::with_capacity(16);
+    for b in serial {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 /// Formats the current UTC timestamp in the ISO-8601 format expected by Cloudflare.
 fn cf_time_string() -> String {
-    chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%S%.3f+00:00")
-        .to_string()
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
+
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+
+    // Civil date from Unix epoch days (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}+00:00")
+}
+
+/// Loads trusted root CA certificates from the Windows `ROOT` store into BoringSSL.
+#[cfg(windows)]
+fn load_windows_root_certs(connector: &mut boring::ssl::SslConnectorBuilder) {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct CertContext {
+        dw_cert_encoding_type: u32,
+        pb_cert_encoded: *const u8,
+        cb_cert_encoded: u32,
+        _p_cert_info: *const c_void,
+        _h_cert_store: *const c_void,
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CertOpenSystemStoreA(h_prov: usize, sz_subsystem_protocol: *const u8) -> *mut c_void;
+        fn CertEnumCertificatesInStore(
+            h_cert_store: *mut c_void,
+            p_prev_cert_context: *const CertContext,
+        ) -> *const CertContext;
+        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
+    }
+
+    unsafe {
+        let store = CertOpenSystemStoreA(0, b"ROOT\0".as_ptr());
+        if store.is_null() {
+            return;
+        }
+        let x509_store = connector.cert_store_mut();
+        let mut ctx = CertEnumCertificatesInStore(store, std::ptr::null());
+        while !ctx.is_null() {
+            let der = std::slice::from_raw_parts(
+                (*ctx).pb_cert_encoded,
+                (*ctx).cb_cert_encoded as usize,
+            );
+            if let Ok(cert) = boring::x509::X509::from_der(der) {
+                let _ = x509_store.add_cert(cert);
+            }
+            ctx = CertEnumCertificatesInStore(store, ctx);
+        }
+        CertCloseStore(store, 0);
+    }
 }
