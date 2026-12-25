@@ -76,6 +76,17 @@ impl SwitchableRelay {
             Ok(copy_len)
         }
     }
+
+    fn try_recv_pkt(&mut self, buf: &mut [u8]) -> Option<usize> {
+        if self.use_direct {
+            self.direct_udp.try_recv(buf).ok().filter(|&n| n > 0)
+        } else {
+            let pkt = self.rx_tunnel2.try_recv().ok()?;
+            let copy_len = pkt.len().min(buf.len());
+            buf[..copy_len].copy_from_slice(&pkt[..copy_len]);
+            Some(copy_len)
+        }
+    }
 }
 
 async fn flush_quic_relay(
@@ -453,7 +464,13 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
                                         &replay,
                                         "H3-MIGRATE-LAB",
                                     )
-                                    .await
+                                    .await?;
+                                    crate::cover::send_quic_v2_probe(
+                                        &prewarm_udp,
+                                        "H3-MIGRATE-LAB",
+                                    )
+                                    .await;
+                                    Ok(())
                                 }));
                             }
                             MigratePhase::Phase1Pinging {
@@ -553,16 +570,22 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
                 };
             }
             res = relay.recv_pkt(&mut recv_buf) => {
-                let n = res?;
+                let mut n = res?;
                 let recv_info = quiche::RecvInfo {
                     from: h3_remote_addr,
                     to: relay.local_addr(),
                 };
-                match conn.recv(&mut recv_buf[..n], recv_info) {
-                    Ok(_) | Err(quiche::Error::Done) => {}
-                    Err(err) => {
-                        eprintln!("[H3-MIGRATE-LAB] quiche recv error: {err}");
-                        break;
+                for _ in 0..64 {
+                    match conn.recv(&mut recv_buf[..n], recv_info) {
+                        Ok(_) | Err(quiche::Error::Done) => {}
+                        Err(err) => {
+                            eprintln!("[H3-MIGRATE-LAB] quiche recv error: {err}");
+                            break;
+                        }
+                    }
+                    match relay.try_recv_pkt(&mut recv_buf) {
+                        Some(more) => n = more,
+                        None => break,
                     }
                 }
 

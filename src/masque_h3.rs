@@ -55,7 +55,8 @@ pub(crate) fn build_quiche_config(
     config.set_initial_max_streams_bidi(100);
     config.set_initial_max_streams_uni(100);
     config.set_disable_active_migration(false);
-    config.enable_dgram(true, 512, 512);
+    config.enable_dgram(true, 1024, 1024);
+    config.set_cc_algorithm(quiche::CongestionControlAlgorithm::Bbr2Gcongestion);
     config.set_initial_congestion_window_packets(32);
     config.discover_pmtu(false);
     config.grease(false);
@@ -132,6 +133,7 @@ pub async fn run_h3_mode(
     let local_addr = udp.local_addr().context("UDP local_addr failed")?;
     if let Some(ref replay) = cover {
         crate::cover::send_lead_in(&udp, replay, "H3").await?;
+        crate::cover::send_quic_v2_probe(&udp, "H3").await;
     }
 
     let mut quic_cfg = build_quiche_config(tls_material, mtu, pq_enabled)?;
@@ -216,13 +218,19 @@ pub async fn run_h3_mode(
                 break;
             }
             res = udp.recv(&mut recv_buf) => {
-                let n = res.context("QUIC UDP recv failed")?;
+                let mut n = res.context("QUIC UDP recv failed")?;
                 let recv_info = quiche::RecvInfo { from: remote_addr, to: local_addr };
-                match conn.recv(&mut recv_buf[..n], recv_info) {
-                    Ok(_) | Err(quiche::Error::Done) => {}
-                    Err(err) => {
-                        eprintln!("[H3] quiche recv error: {err}");
-                        break;
+                for _ in 0..64 {
+                    match conn.recv(&mut recv_buf[..n], recv_info) {
+                        Ok(_) | Err(quiche::Error::Done) => {}
+                        Err(err) => {
+                            eprintln!("[H3] quiche recv error: {err}");
+                            break;
+                        }
+                    }
+                    match udp.try_recv(&mut recv_buf) {
+                        Ok(more) if more > 0 => n = more,
+                        _ => break,
                     }
                 }
 
@@ -330,7 +338,7 @@ pub async fn run_h3_mode(
                     break;
                 };
                 let _ = conn.dgram_send(&first);
-                for _ in 0..32 {
+                for _ in 0..64 {
                     match rx_from_tun.try_recv() {
                         Ok(more) => {
                             if conn.dgram_send(&more).is_err() {
@@ -833,9 +841,9 @@ mod tests {
                             quiche::h3::Event::Headers { list, .. } => {
                                 if list.iter().any(|h| h.name() == b":status" && h.value() == b"200") {
                                     cli_got_200 = true;
-                                    // Saturate dgram_send queue (512) to verify graceful Err(Done)
+                                    // Saturate dgram_send queue (1024) to verify graceful Err(Done)
                                     let framed = datagram::wrap_h3_dgram(sid / 4, &[0x45; 64]);
-                                    for _ in 0..600 {
+                                    for _ in 0..1200 {
                                         if let Err(quiche::Error::Done) = cli_conn.dgram_send(&framed) {
                                             queue_full_hit = true;
                                             break;
