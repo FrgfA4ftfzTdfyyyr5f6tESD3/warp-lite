@@ -426,6 +426,7 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
     let mut phase_tick = tokio::time::interval(Duration::from_millis(PHASE_PING_INTERVAL_MS));
     phase_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut prewarm_task: Option<tokio::task::JoinHandle<Result<()>>> = None;
+    let mut phase1_echoes = 0u64;
     let mut _route_guard: Option<route::RouteGuard> = None;
     let mut _tun_keep: Option<Arc<tun_rs::AsyncDevice>> = None;
 
@@ -438,11 +439,19 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
             );
             break;
         }
+        if conn.timeout() == Some(Duration::ZERO) {
+            conn.on_timeout();
+            flush_quic_relay(&mut conn, &mut relay, &mut out_buf).await?;
+        }
         let sleep_dur = conn.timeout().unwrap_or(Duration::from_secs(30));
 
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                println!("\n[SHUTDOWN] Ctrl+C received, cleaning up routes and exiting...");
+                let st = conn.stats();
+                println!(
+                    "\n[SHUTDOWN] Ctrl+C received (quic_sent={}, quic_recv={}, lost={}), cleaning up routes and exiting...",
+                    st.sent, st.recv, st.lost
+                );
                 let _ = conn.close(true, 0x00, b"shutdown");
                 let _ = flush_quic_relay(&mut conn, &mut relay, &mut out_buf).await;
                 break;
@@ -664,6 +673,8 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
                     if let Some((_fid, ip_pkt)) = datagram::unwrap_h3_dgram(&dgram_buf[..len]) {
                         if let Some(ref sender) = tx_to_tun {
                             let _ = sender.try_send(ip_pkt.to_vec());
+                        } else {
+                            let _ = &mut phase1_echoes;
                         }
                     }
                 }

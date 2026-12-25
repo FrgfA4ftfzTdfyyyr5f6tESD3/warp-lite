@@ -57,6 +57,7 @@ pub(crate) fn build_quiche_config(
     config.set_disable_active_migration(false);
     config.enable_dgram(true, 1024, 1024);
     config.set_cc_algorithm(quiche::CongestionControlAlgorithm::Bbr2Gcongestion);
+    config.enable_pacing(false);
     config.set_initial_congestion_window_packets(32);
     config.discover_pmtu(false);
     config.grease(false);
@@ -208,6 +209,10 @@ pub async fn run_h3_mode(
             break;
         }
 
+        if conn.timeout() == Some(Duration::ZERO) {
+            conn.on_timeout();
+            flush_quic_udp(&mut conn, &udp, &mut out_buf).await?;
+        }
         let sleep_dur = conn.timeout().unwrap_or(Duration::from_secs(30));
 
         tokio::select! {
@@ -279,11 +284,11 @@ pub async fn run_h3_mode(
                                 });
 
                                 _tun_keep = Some(tun);
-                                let guard = route::RouteGuard::apply(
+                                let guard = route::RouteGuard::apply_with_fw(
                                     "warp0",
                                     remote_addr.ip(),
                                     &cfg.exclude_ips,
-                                    true,
+                                    Some(0),
                                 )
                                 .map_err(|err| anyhow!("failed to configure routes: {err}"))?;
                                 _route_guard = Some(guard);

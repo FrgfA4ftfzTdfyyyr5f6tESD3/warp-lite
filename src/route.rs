@@ -39,6 +39,7 @@ use std::thread;
 use std::time::Duration;
 
 #[cfg(target_os = "windows")]
+#[allow(dead_code)]
 const FW_DELAY_SECS: u64 = 20;
 
 #[cfg(target_os = "windows")]
@@ -76,6 +77,7 @@ pub struct RouteGuard {
 impl RouteGuard {
     /// Applies system routes, DNS, and delayed firewall rules (used by QUIC/H3).
     #[cfg(target_os = "windows")]
+    #[allow(dead_code)]
     pub fn apply(
         tun_name: &str,
         endpoint_ip: IpAddr,
@@ -251,6 +253,7 @@ impl RouteGuard {
 
     /// Stub route configuration for non-Windows targets.
     #[cfg(not(target_os = "windows"))]
+    #[allow(dead_code)]
     pub fn apply(
         _tun_name: &str,
         _endpoint_ip: IpAddr,
