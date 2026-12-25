@@ -1,0 +1,59 @@
+warp-lite
+Copyright 2026 warp-lite contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+--------------------------------------------------------------------------------
+Third-Party Software Notices and Licenses
+--------------------------------------------------------------------------------
+
+1. quiche (0.30.2) — BSD-2-Clause
+   Copyright (C) 2018-2019, Cloudflare, Inc.
+   All rights reserved.
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are met:
+   * Redistributions of source code must retain the above copyright notice,
+     this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above copyright notice,
+     this list of conditions and the following disclaimer in the documentation
+     and/or other materials provided with the distribution.
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+   DISCLAIMED.
+
+2. boringtun (0.7.1) — BSD-3-Clause
+   Copyright (c) Cloudflare, Inc. and boringtun contributors.
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted under the terms of the BSD 3-Clause License.
+
+3. boring (5.7.2) / BoringSSL — Apache-2.0 / OpenSSL & ISC
+   Copyright 2011-2017 Google Inc.
+   Copyright 2013 Jack Lloyd
+   Copyright 2013-2014 Steven Fackler
+   Copyright 2020 Ivan Nikulin <ifaaan@gmail.com>
+   Licensed under the Apache License, Version 2.0.
+
+4. tokio-boring (5.7.2) — MIT OR Apache-2.0
+   Copyright (c) 2016 Tokio contributors
+   Copyright (c) 2020 Ivan Nikulin <ifaaan@gmail.com>
+
+5. tokio (1.54.2) — MIT
+   Copyright (c) Tokio Contributors
+
+6. tun-rs (2.8.21) — Apache-2.0
+   Copyright (c) tun-rs contributors
+
+7. socket2 (0.5.10) — MIT OR Apache-2.0
+   Copyright (c) 2014 Alex Crichton
+
+All transitive Rust dependencies in Cargo.lock are permissively licensed
+(MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Unlicense, Unicode-3.0).
+
+Empirical Protocol References:
+- warp-ram-router (MIT License): https://github.com/FrgfA4ftfzTdfyyyr5f6tESD3/warp-ram-router
+- usque / usque-rs (MIT License): https://github.com/Diniboy1123
