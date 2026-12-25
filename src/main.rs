@@ -59,6 +59,22 @@ async fn main() -> Result<()> {
                 });
             let h2_remote_addr = parse_endpoint(raw_endpoint, DEFAULT_ENDPOINT_PORT)?;
             let pq_enabled = !args.no_pq;
+            if args.nat64 {
+                if !args.h3 {
+                    bail!("--nat64 with --wg-conf requires --h3 (Mode 3: H2 -> WG2 -> NAT64 -> WARP H3, then migrate onto H2 -> NAT64)");
+                }
+                return lab::nat64_chain::run_nat64_h3_migrate(
+                    h2_remote_addr,
+                    &sni,
+                    MASQUE_AUTHORITY,
+                    &mut cfg,
+                    &tls_material,
+                    &args,
+                    Path::new(conf_path),
+                    pq_enabled,
+                )
+                .await;
+            }
             if args.h3 {
                 return lab::warp_h3_migrate::run_warp_h3_migrate_over_h2_chain(
                     h2_remote_addr,
@@ -119,6 +135,36 @@ async fn main() -> Result<()> {
         let profile = wireguard::WireGuardProfile::from_conf_file(Path::new(conf_path), args.mtu)?;
         println!("[CONNECT] Connecting via WireGuard (.conf) to {} ...", profile.endpoint);
         return wireguard::run_wireguard_mode(profile, &[], cover_replay).await;
+    }
+
+    if args.nat64 {
+        if !args.h2 || (args.wg == args.h3) {
+            bail!("--nat64 requires --h2 together with either --wg or --h3");
+        }
+        let mut cfg = config::Config::load_from_file(CONFIG_PATH)?;
+        let sni = resolve_and_persist_sni(&mut cfg, args.sni.as_deref())?;
+        let tls_material = tls::prepare_tls_material(&cfg)?;
+        let raw_endpoint = args
+            .endpoint
+            .as_deref()
+            .or(cfg.endpoint.as_deref())
+            .unwrap_or(if args.ipv6 {
+                &cfg.endpoint_v6
+            } else {
+                &cfg.endpoint_v4
+            });
+        let h2_remote_addr = parse_endpoint(raw_endpoint, DEFAULT_ENDPOINT_PORT)?;
+        let pq_enabled = !args.no_pq;
+        return lab::nat64_chain::run_nat64_chain(
+            h2_remote_addr,
+            &sni,
+            MASQUE_AUTHORITY,
+            &mut cfg,
+            &tls_material,
+            &args,
+            pq_enabled,
+        )
+        .await;
     }
 
     let mtu = args.mtu.unwrap_or(tun_dev::TUN_MTU);

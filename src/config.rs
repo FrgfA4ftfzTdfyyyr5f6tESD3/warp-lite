@@ -64,6 +64,7 @@ pub struct Config {
     pub private_key: String,
     pub endpoint: Option<String>,
     pub sni: Option<String>,
+    pub nat64_prefix: Option<String>,
     pub endpoint_v4: String,
     pub endpoint_v6: String,
     pub endpoint_pub_key: String,
@@ -109,6 +110,7 @@ impl Config {
             private_key: req("private_key")?,
             endpoint: opt("endpoint"),
             sni: opt("sni"),
+            nat64_prefix: opt("nat64_prefix"),
             endpoint_v4: req("endpoint_v4")?,
             endpoint_v6: req("endpoint_v6")?,
             endpoint_pub_key: req("endpoint_pub_key")?,
@@ -136,6 +138,9 @@ impl Config {
         ];
         if let Some(sni) = &self.sni {
             fields.push(("sni".into(), JsonValue::String(sni.clone())));
+        }
+        if let Some(nat64_prefix) = &self.nat64_prefix {
+            fields.push(("nat64_prefix".into(), JsonValue::String(nat64_prefix.clone())));
         }
         fields.extend([
             ("endpoint_v4".into(), JsonValue::String(self.endpoint_v4.clone())),
@@ -199,6 +204,7 @@ impl Config {
             private_key: crate::util::b64_encode(priv_key_der),
             endpoint: None,
             sni: None,
+            nat64_prefix: None,
             endpoint_v4: ep_v4,
             endpoint_v6: ep_v6,
             endpoint_pub_key,
@@ -310,6 +316,7 @@ mod tests {
             private_key: "AAAA".into(),
             endpoint: Some("162.159.198.2:443".into()),
             sni: Some("speed.cloudflare.com".into()),
+            nat64_prefix: Some("2a01:4f9:c010:3f02:64::/96".into()),
             endpoint_v4: "162.159.192.1".into(),
             endpoint_v6: "2606:4700:d0::a29f:c001".into(),
             endpoint_pub_key: "-----BEGIN PUBLIC KEY-----\nZm9v\n-----END PUBLIC KEY-----".into(),
@@ -337,6 +344,10 @@ mod tests {
         let text = cfg.to_json().to_string_pretty();
         let parsed = Config::from_json(&JsonValue::parse(&text).unwrap()).unwrap();
         assert_eq!(parsed.sni.as_deref(), Some("speed.cloudflare.com"));
+        assert_eq!(
+            parsed.nat64_prefix.as_deref(),
+            Some("2a01:4f9:c010:3f02:64::/96")
+        );
         assert_eq!(parsed.exclude_ips, vec!["10.0.0.0/8"]);
         assert_eq!(parsed.wireguard.as_ref().unwrap().id, "wg-id");
         assert_eq!(parsed.quic_migration.as_ref().unwrap().id, "id-1");

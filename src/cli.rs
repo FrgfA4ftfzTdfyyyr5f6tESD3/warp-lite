@@ -25,6 +25,9 @@ Options (connect):
       --no-pq                      Disable Post-Quantum key exchange
       --roam                       Mode 4: H2 -> WG .conf -> direct OS UDP
       --h3                         Mode 3: H2 -> WG .conf -> WARP H3 -> direct OS UDP
+      --nat64                      Chain H2 -> NAT64 -> WARP (WG or H3)
+      --nat64-prefix <IDX|CIDR>    Select NAT64 provider index (1..6) or /96 prefix
+      --nat64-test                 Benchmark all NAT64 providers and print working ones
       --warp-endpoint <IP[:PORT]>  Override WARP endpoint in 3-tunnel mode
       --sni <HOSTNAME>             Set and persist custom TLS SNI hostname
       --cover-file <PATH>          Replay Protocol 19 (.hex/.bin) cover on direct UDP
@@ -58,6 +61,9 @@ pub struct ConnectArgs {
     pub no_pq: bool,
     pub roam: bool,
     pub h3: bool,
+    pub nat64: bool,
+    pub nat64_prefix: Option<String>,
+    pub nat64_test: bool,
     pub warp_endpoint: Option<String>,
     pub sni: Option<String>,
     pub cover_file: Option<String>,
@@ -78,6 +84,9 @@ impl Default for ConnectArgs {
             insecure: false,
             no_pq: false,
             roam: false,
+            nat64: false,
+            nat64_prefix: None,
+            nat64_test: false,
             warp_endpoint: None,
             sni: None,
             cover_file: None,
@@ -172,6 +181,11 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
             "--no-pq" => out.no_pq = true,
             "--roam" => out.roam = true,
             "--h3" => out.h3 = true,
+            "--nat64" => out.nat64 = true,
+            "--nat64-prefix" => {
+                out.nat64_prefix = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+            }
+            "--nat64-test" => out.nat64_test = true,
             "--warp-endpoint" => {
                 out.warp_endpoint = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
             }

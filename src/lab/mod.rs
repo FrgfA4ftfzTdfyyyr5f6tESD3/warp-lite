@@ -1,4 +1,5 @@
 pub mod h2_wg_chain;
+pub mod nat64_chain;
 pub mod warp_h3_migrate;
 pub mod warp_wg_roam;
 pub mod wg_roam;
