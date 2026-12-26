@@ -482,9 +482,10 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
                                         "H3-MIGRATE-LAB",
                                     )
                                     .await?;
-                                    crate::cover::send_quic_v2_probe(
+                                    crate::cover::send_quic_v2_probe_with_count(
                                         &prewarm_udp,
                                         "H3-MIGRATE-LAB",
+                                        replay.options.quic_probes,
                                     )
                                     .await;
                                     Ok(())

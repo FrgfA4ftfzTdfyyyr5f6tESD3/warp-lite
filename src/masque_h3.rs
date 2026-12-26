@@ -134,7 +134,7 @@ pub async fn run_h3_mode(
     let local_addr = udp.local_addr().context("UDP local_addr failed")?;
     if let Some(ref replay) = cover {
         crate::cover::send_lead_in(&udp, replay, "H3").await?;
-        crate::cover::send_quic_v2_probe(&udp, "H3").await;
+        crate::cover::send_quic_v2_probe_with_count(&udp, "H3", replay.options.quic_probes).await;
     }
 
     let mut quic_cfg = build_quiche_config(tls_material, mtu, pq_enabled)?;
