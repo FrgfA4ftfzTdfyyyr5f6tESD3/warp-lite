@@ -20,6 +20,7 @@ mod net_raw;
 mod packet;
 mod register;
 mod route;
+mod scan;
 mod tls;
 mod tun_dev;
 mod util;

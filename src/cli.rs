@@ -2,7 +2,7 @@ use crate::error::Result;
 use crate::{anyhow, bail};
 use std::path::Path;
 
-use crate::{config, register};
+use crate::{config, register, scan};
 
 const HELP_TEXT: &str = "\
 Lightweight Cloudflare WARP client (MASQUE H3/H2 & WireGuard)
@@ -10,9 +10,12 @@ Lightweight Cloudflare WARP client (MASQUE H3/H2 & WireGuard)
 Usage: warp-lite [COMMAND] [OPTIONS]
 
 Commands:
-  connect   Connect to the Cloudflare WARP tunnel (default)
-  register  Register new MASQUE and WireGuard device profiles in config.json
-  reset     Remove the existing config.json file
+  connect      Connect to the Cloudflare WARP tunnel (default)
+  register     Register new MASQUE and WireGuard device profiles in config.json
+  refresh      Fetch latest endpoints, peer keys, and policy via GET /v0/reg/{id}
+  rotate-keys  Rotate P-256 and X25519 keys in-place via PATCH /v0/reg/{id}
+  scan         Scan Cloudflare Anycast endpoints for H2/TLS and/or WireGuard 0xC0
+  reset        Delete device registrations on Cloudflare and remove config.json
 
 Options (connect):
   -e, --endpoint <IP[:PORT]>       Override endpoint address
@@ -35,19 +38,28 @@ Options (connect):
   -h, --help                       Print help
   -V, --version                    Print version
 
-Options (register):
-  -f, --force                      Overwrite an existing config.json file
+Options (register / refresh / rotate-keys / reset):
+  -f, --force                      Overwrite an existing config.json file (register)
+  -6, --ipv6                       Connect to api.cloudflareclient.com over IPv6
+      --api-ip <IP>                Connect to a specific API IP instead of DNS
+      --local-only                 Only delete local config.json without API DELETE (reset)
+
+Options (scan):
+  -6, --ipv6                       Scan IPv6 Anycast ranges instead of IPv4
+      --h2                         Scan MASQUE H2/TLS endpoints (default)
+      --wg                         Scan WireGuard 0xC0 endpoints
+      --all                        Scan both H2/TLS and WireGuard 0xC0 endpoints
+      --limit <N>                  Maximum candidate endpoints per protocol (default: 40)
+      --save                       Save fastest H2 endpoint to config.json
 
 Examples:
   warp-lite connect
   warp-lite connect --h2 --insecure -e [2606:4700:103::2]:443
-  warp-lite connect --h2 --wg-conf wg0.conf --insecure -e [2606:4700:103::2]:443
-  warp-lite connect --h2 --wg-conf wg0.conf --roam --insecure -e [2606:4700:103::2]:443
   warp-lite connect --h2 --wg-conf wg0.conf --wg --insecure -e [2606:4700:103::2]:443
-  warp-lite connect --h2 --wg-conf wg0.conf --h3 --warp-endpoint [2606:4700:103::2]:8095 --insecure -e [2606:4700:103::2]:443
-  warp-lite connect --wg
-  warp-lite connect --wg-conf wg0.conf
-  warp-lite register --force";
+  warp-lite register --force
+  warp-lite refresh -6
+  warp-lite rotate-keys
+  warp-lite scan --all --save";
 
 /// Holds parsed CLI options for establishing a tunnel connection.
 pub struct ConnectArgs {
@@ -98,8 +110,21 @@ impl Default for ConnectArgs {
 enum ParsedCommand {
     Help,
     Version,
-    Reset,
-    Register { force: bool },
+    Reset {
+        target: register::ApiTarget,
+        local_only: bool,
+    },
+    Register {
+        force: bool,
+        target: register::ApiTarget,
+    },
+    Refresh {
+        target: register::ApiTarget,
+    },
+    RotateKeys {
+        target: register::ApiTarget,
+    },
+    Scan(scan::ScanArgs),
     Connect(ConnectArgs),
 }
 
@@ -134,24 +159,90 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
         "-h" | "--help" => return Ok(ParsedCommand::Help),
         "-V" | "--version" => return Ok(ParsedCommand::Version),
         "reset" => {
-            if raw.len() > 1 && matches!(raw[1].as_str(), "-h" | "--help") {
-                return Ok(ParsedCommand::Help);
+            let mut target = register::ApiTarget::default();
+            let mut local_only = false;
+            let mut i = 1usize;
+            while i < raw.len() {
+                let token = raw[i].as_str();
+                let (flag, inline_val) = match token.split_once('=') {
+                    Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+                    _ => (token, None),
+                };
+                match flag {
+                    "-h" | "--help" => return Ok(ParsedCommand::Help),
+                    "-6" | "--ipv6" => target.use_v6 = true,
+                    "--api-ip" => {
+                        target.api_ip = Some(next_arg_value(&raw, &mut i, inline_val, flag)?);
+                    }
+                    "--local-only" => local_only = true,
+                    other => bail!("unexpected argument '{other}' for `reset`"),
+                }
+                i += 1;
             }
-            if raw.len() > 1 {
-                bail!("unexpected argument '{}' for `reset`", raw[1]);
-            }
-            return Ok(ParsedCommand::Reset);
+            return Ok(ParsedCommand::Reset { target, local_only });
         }
         "register" => {
             let mut force = false;
-            for arg in &raw[1..] {
-                match arg.as_str() {
+            let mut target = register::ApiTarget::default();
+            let mut i = 1usize;
+            while i < raw.len() {
+                let token = raw[i].as_str();
+                let (flag, inline_val) = match token.split_once('=') {
+                    Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+                    _ => (token, None),
+                };
+                match flag {
                     "-f" | "--force" => force = true,
+                    "-6" | "--ipv6" => target.use_v6 = true,
+                    "--api-ip" => {
+                        target.api_ip = Some(next_arg_value(&raw, &mut i, inline_val, flag)?);
+                    }
                     "-h" | "--help" => return Ok(ParsedCommand::Help),
                     other => bail!("unexpected argument '{other}' for `register`"),
                 }
+                i += 1;
             }
-            return Ok(ParsedCommand::Register { force });
+            return Ok(ParsedCommand::Register { force, target });
+        }
+        "refresh" => {
+            let target = parse_api_target_args(&raw[1..], "refresh")?;
+            return Ok(match target {
+                Some(t) => ParsedCommand::Refresh { target: t },
+                None => ParsedCommand::Help,
+            });
+        }
+        "rotate-keys" => {
+            let target = parse_api_target_args(&raw[1..], "rotate-keys")?;
+            return Ok(match target {
+                Some(t) => ParsedCommand::RotateKeys { target: t },
+                None => ParsedCommand::Help,
+            });
+        }
+        "scan" => {
+            let mut sargs = scan::ScanArgs::default();
+            let mut i = 1usize;
+            while i < raw.len() {
+                let token = raw[i].as_str();
+                let (flag, inline_val) = match token.split_once('=') {
+                    Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+                    _ => (token, None),
+                };
+                match flag {
+                    "-h" | "--help" => return Ok(ParsedCommand::Help),
+                    "-6" | "--ipv6" => sargs.ipv6 = true,
+                    "--h2" => sargs.proto = scan::ScanProto::H2,
+                    "--wg" => sargs.proto = scan::ScanProto::Wg,
+                    "--all" => sargs.proto = scan::ScanProto::All,
+                    "--save" => sargs.save = true,
+                    "--limit" => {
+                        let s = next_arg_value(&raw, &mut i, inline_val, flag)?;
+                        sargs.limit = s.parse().map_err(|_| anyhow!("invalid --limit '{s}'"))?;
+                    }
+                    other => bail!("unexpected argument '{other}' for `scan`"),
+                }
+                i += 1;
+            }
+            return Ok(ParsedCommand::Scan(sargs));
         }
         "connect" => idx = 1,
         _ => {}
@@ -224,50 +315,111 @@ pub async fn handle_cli(config_path: &str) -> Result<Option<ConnectArgs>> {
             println!("warp-lite {}", env!("CARGO_PKG_VERSION"));
             Ok(None)
         }
-        ParsedCommand::Reset => {
-            reset_config(config_path)?;
+        ParsedCommand::Reset { target, local_only } => {
+            reset_config(config_path, &target, local_only).await?;
             Ok(None)
         }
-        ParsedCommand::Register { force } => {
-            register_device(config_path, force).await?;
+        ParsedCommand::Register { force, target } => {
+            register_device(config_path, force, &target).await?;
+            Ok(None)
+        }
+        ParsedCommand::Refresh { target } => {
+            refresh_config(config_path, &target).await?;
+            Ok(None)
+        }
+        ParsedCommand::RotateKeys { target } => {
+            rotate_keys(config_path, &target).await?;
+            Ok(None)
+        }
+        ParsedCommand::Scan(sargs) => {
+            scan::run_scan(config_path, sargs).await?;
             Ok(None)
         }
         ParsedCommand::Connect(args) => Ok(Some(args)),
     }
 }
 
-/// Removes an existing configuration file if present.
-fn reset_config(config_path: &str) -> Result<()> {
-    if Path::new(config_path).exists() {
-        std::fs::remove_file(config_path)?;
-        println!("[CLI] Removed old {config_path}.");
-    } else {
-        println!("[CLI] No existing {config_path} found.");
+fn parse_api_target_args(args: &[String], cmd: &str) -> Result<Option<register::ApiTarget>> {
+    let mut target = register::ApiTarget::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        let token = args[i].as_str();
+        let (flag, inline_val) = match token.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+            _ => (token, None),
+        };
+        match flag {
+            "-h" | "--help" => return Ok(None),
+            "-6" | "--ipv6" => target.use_v6 = true,
+            "--api-ip" => {
+                target.api_ip = Some(next_arg_value(args, &mut i, inline_val, flag)?);
+            }
+            other => bail!("unexpected argument '{other}' for `{cmd}`"),
+        }
+        i += 1;
     }
+    Ok(Some(target))
+}
+
+/// Removes an existing configuration file and optionally deregisters its devices on Cloudflare.
+async fn reset_config(
+    config_path: &str,
+    target: &register::ApiTarget,
+    local_only: bool,
+) -> Result<()> {
+    if !Path::new(config_path).exists() {
+        println!("[CLI] No existing {config_path} found.");
+        return Ok(());
+    }
+
+    if !local_only {
+        if let Ok(cfg) = config::Config::load_from_file(config_path) {
+            for (label, id, tok) in [
+                ("MASQUE", cfg.id.as_str(), cfg.access_token.as_str()),
+                (
+                    "WireGuard",
+                    cfg.wireguard.as_ref().map(|w| w.id.as_str()).unwrap_or(""),
+                    cfg.wireguard.as_ref().map(|w| w.access_token.as_str()).unwrap_or(""),
+                ),
+                (
+                    "quic_migration",
+                    cfg.quic_migration.as_ref().map(|q| q.id.as_str()).unwrap_or(""),
+                    cfg.quic_migration.as_ref().map(|q| q.access_token.as_str()).unwrap_or(""),
+                ),
+            ] {
+                if !id.is_empty() && !tok.is_empty() {
+                    match register::delete_device(id, tok, target).await {
+                        Ok(()) => println!("[RESET] Deleted {label} device {id} on Cloudflare."),
+                        Err(err) => eprintln!("[RESET] Warning: failed to delete {label} {id}: {err}"),
+                    }
+                }
+            }
+        }
+    }
+
+    std::fs::remove_file(config_path)?;
+    println!("[CLI] Removed {config_path}.");
     Ok(())
 }
 
-/// Registers new MASQUE and WireGuard WARP profiles and saves them into `config_path`.
-async fn register_device(config_path: &str, force: bool) -> Result<()> {
-    if Path::new(config_path).exists() {
-        if !force {
-            bail!("{config_path} already exists. Use `register --force` to overwrite it.");
-        }
-        std::fs::remove_file(config_path)?;
-        println!("[CLI] Removed old {config_path}.");
+/// Registers new MASQUE and WireGuard WARP profiles via `/v0/reg` and saves them into `config_path`.
+async fn register_device(
+    config_path: &str,
+    force: bool,
+    target: &register::ApiTarget,
+) -> Result<()> {
+    if Path::new(config_path).exists() && !force {
+        bail!("{config_path} already exists. Use `register --force` to overwrite it.");
     }
 
-    println!("[REGISTER] Creating new WARP account...");
-    let account = register::register("PC", "en_US", None).await?;
+    println!("[REGISTER] Registering MASQUE profile via /v0/reg (secp256r1)...");
     let (priv_key_der, pub_key_der) = register::generate_ec_keypair()?;
-
-    println!("[REGISTER] Enrolling P-256 key for MASQUE...");
-    let enrolled = register::enroll_key(&account, &pub_key_der, None).await?;
+    let account = register::register_masque("PC", "en_US", &pub_key_der, None, target).await?;
     let mut new_cfg =
-        config::Config::from_account_data(&enrolled, &account.token, &priv_key_der)?;
+        config::Config::from_account_data(&account, &account.token, &priv_key_der)?;
 
-    println!("[REGISTER] Creating independent WireGuard registration...");
-    match register::register_wireguard("PC", "en_US", None).await {
+    println!("[REGISTER] Creating independent WireGuard registration via /v0/reg...");
+    match register::register_wireguard("PC", "en_US", None, target).await {
         Ok((wg_account, wg_priv_key, wg_pub_key)) => {
             new_cfg.wireguard = Some(config::WireGuardConfig::from_account_data(
                 &wg_account,
@@ -283,7 +435,7 @@ async fn register_device(config_path: &str, force: bool) -> Result<()> {
     }
 
     println!("[REGISTER] Creating independent MASQUE profile (`quic_migration`)...");
-    match register_masque_profile().await {
+    match register_masque_profile(target).await {
         Ok(mig_cfg) => {
             new_cfg.quic_migration = Some(Box::new(mig_cfg));
         }
@@ -299,11 +451,92 @@ async fn register_device(config_path: &str, force: bool) -> Result<()> {
     Ok(())
 }
 
-async fn register_masque_profile() -> Result<config::Config> {
-    let account = register::register("PC", "en_US", None).await?;
+async fn register_masque_profile(target: &register::ApiTarget) -> Result<config::Config> {
     let (priv_key_der, pub_key_der) = register::generate_ec_keypair()?;
-    let enrolled = register::enroll_key(&account, &pub_key_der, None).await?;
-    config::Config::from_account_data(&enrolled, &account.token, &priv_key_der)
+    let account = register::register_masque("PC", "en_US", &pub_key_der, None, target).await?;
+    config::Config::from_account_data(&account, &account.token, &priv_key_der)
+}
+
+/// Refreshes endpoints, peer keys, and tunnel IPs from `GET /v0/reg/{id}`.
+async fn refresh_config(config_path: &str, target: &register::ApiTarget) -> Result<()> {
+    let mut cfg = config::Config::load_from_file(config_path)?;
+
+    println!("[REFRESH] Fetching MASQUE config via GET /v0/reg/{}...", cfg.id);
+    let main_acc = register::get_device(&cfg.id, &cfg.access_token, target).await?;
+    cfg.update_from_account_data(&main_acc)?;
+    println!(
+        "[REFRESH] MASQUE endpoints: v4={}, v6={}, ports={:?}",
+        cfg.endpoint_v4, cfg.endpoint_v6, cfg.endpoint_ports
+    );
+
+    if let Some(ref mut wg) = cfg.wireguard {
+        match register::get_device(&wg.id, &wg.access_token, target).await {
+            Ok(wg_acc) => {
+                wg.update_from_account_data(&wg_acc)?;
+                println!(
+                    "[REFRESH] WireGuard endpoints: v4={}, v6={}, ports={:?}",
+                    wg.endpoint_v4, wg.endpoint_v6, wg.endpoint_ports
+                );
+            }
+            Err(err) => eprintln!("[REFRESH] Warning: WireGuard refresh failed: {err}"),
+        }
+    }
+
+    if let Some(ref mut qm) = cfg.quic_migration {
+        match register::get_device(&qm.id, &qm.access_token, target).await {
+            Ok(qm_acc) => {
+                qm.update_from_account_data(&qm_acc)?;
+                println!("[REFRESH] Refreshed `quic_migration` profile.");
+            }
+            Err(err) => eprintln!("[REFRESH] Warning: `quic_migration` refresh failed: {err}"),
+        }
+    }
+
+    cfg.save(config_path)?;
+    println!("[REFRESH] Updated {config_path} successfully.");
+    Ok(())
+}
+
+/// Rotates P-256 and X25519 keys in-place via `PATCH /v0/reg/{id}` while keeping the same account.
+async fn rotate_keys(config_path: &str, target: &register::ApiTarget) -> Result<()> {
+    let mut cfg = config::Config::load_from_file(config_path)?;
+
+    println!("[ROTATE] Rotating MASQUE P-256 key via PATCH /v0/reg/{}...", cfg.id);
+    let (new_priv_der, new_pub_der) = register::generate_ec_keypair()?;
+    let main_acc =
+        register::rotate_masque_key(&cfg.id, &cfg.access_token, &new_pub_der, target).await?;
+    cfg.private_key = crate::util::b64_encode(&new_priv_der);
+    cfg.update_from_account_data(&main_acc)?;
+    println!("[ROTATE] MASQUE key rotated successfully.");
+
+    if let Some(ref mut wg) = cfg.wireguard {
+        let (new_wg_priv, new_wg_pub) = register::generate_wg_keypair();
+        match register::rotate_wireguard_key(&wg.id, &wg.access_token, &new_wg_pub, target).await {
+            Ok(wg_acc) => {
+                wg.private_key = new_wg_priv;
+                wg.public_key = new_wg_pub;
+                wg.update_from_account_data(&wg_acc)?;
+                println!("[ROTATE] WireGuard X25519 key rotated successfully.");
+            }
+            Err(err) => eprintln!("[ROTATE] Warning: WireGuard key rotation failed: {err}"),
+        }
+    }
+
+    if let Some(ref mut qm) = cfg.quic_migration {
+        let (qm_priv, qm_pub) = register::generate_ec_keypair()?;
+        match register::rotate_masque_key(&qm.id, &qm.access_token, &qm_pub, target).await {
+            Ok(qm_acc) => {
+                qm.private_key = crate::util::b64_encode(&qm_priv);
+                qm.update_from_account_data(&qm_acc)?;
+                println!("[ROTATE] `quic_migration` P-256 key rotated successfully.");
+            }
+            Err(err) => eprintln!("[ROTATE] Warning: `quic_migration` key rotation failed: {err}"),
+        }
+    }
+
+    cfg.save(config_path)?;
+    println!("[ROTATE] Saved rotated keys to {config_path}.");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -341,8 +574,35 @@ mod tests {
         }
 
         assert!(matches!(
-            parse_cli_args_from(&s(&["register", "--force"])).unwrap(),
-            ParsedCommand::Register { force: true }
+            parse_cli_args_from(&s(&["register", "--force", "-6"])).unwrap(),
+            ParsedCommand::Register {
+                force: true,
+                target: register::ApiTarget { use_v6: true, .. }
+            }
+        ));
+        assert!(matches!(
+            parse_cli_args_from(&s(&["refresh", "--api-ip", "162.159.198.2"])).unwrap(),
+            ParsedCommand::Refresh {
+                target: register::ApiTarget { api_ip: Some(_), .. }
+            }
+        ));
+        assert!(matches!(
+            parse_cli_args_from(&s(&["rotate-keys"])).unwrap(),
+            ParsedCommand::RotateKeys { .. }
+        ));
+        assert!(matches!(
+            parse_cli_args_from(&s(&["scan", "--all", "--save", "-6", "--limit", "12"])).unwrap(),
+            ParsedCommand::Scan(scan::ScanArgs {
+                proto: scan::ScanProto::All,
+                ipv6: true,
+                limit: 12,
+                save: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_cli_args_from(&s(&["reset", "--local-only"])).unwrap(),
+            ParsedCommand::Reset { local_only: true, .. }
         ));
         assert!(parse_cli_args_from(&s(&["connect", "--unknown-flag"])).is_err());
         assert!(parse_cli_args_from(&s(&["connect", "--mtu", "abc"])).is_err());

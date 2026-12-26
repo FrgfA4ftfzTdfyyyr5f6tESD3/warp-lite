@@ -13,6 +13,7 @@ pub struct WireGuardConfig {
     pub public_key: String,
     pub endpoint_v4: String,
     pub endpoint_v6: String,
+    pub endpoint_ports: Vec<u16>,
     pub endpoint_pub_key: String,
     pub id: String,
     pub access_token: String,
@@ -32,6 +33,7 @@ impl WireGuardConfig {
             public_key: req("public_key")?,
             endpoint_v4: req("endpoint_v4")?,
             endpoint_v6: req("endpoint_v6")?,
+            endpoint_ports: parse_ports_array(v.get("endpoint_ports")),
             endpoint_pub_key: req("endpoint_pub_key")?,
             id: req("id")?,
             access_token: req("access_token")?,
@@ -41,11 +43,24 @@ impl WireGuardConfig {
     }
 
     fn to_json(&self) -> JsonValue {
-        JsonValue::Object(vec![
+        let mut fields = vec![
             ("private_key".into(), JsonValue::String(self.private_key.clone())),
             ("public_key".into(), JsonValue::String(self.public_key.clone())),
             ("endpoint_v4".into(), JsonValue::String(self.endpoint_v4.clone())),
             ("endpoint_v6".into(), JsonValue::String(self.endpoint_v6.clone())),
+        ];
+        if !self.endpoint_ports.is_empty() {
+            fields.push((
+                "endpoint_ports".into(),
+                JsonValue::Array(
+                    self.endpoint_ports
+                        .iter()
+                        .map(|p| JsonValue::Number(f64::from(*p)))
+                        .collect(),
+                ),
+            ));
+        }
+        fields.extend([
             (
                 "endpoint_pub_key".into(),
                 JsonValue::String(self.endpoint_pub_key.clone()),
@@ -54,7 +69,8 @@ impl WireGuardConfig {
             ("access_token".into(), JsonValue::String(self.access_token.clone())),
             ("ipv4".into(), JsonValue::String(self.ipv4.clone())),
             ("ipv6".into(), JsonValue::String(self.ipv6.clone())),
-        ])
+        ]);
+        JsonValue::Object(fields)
     }
 }
 
@@ -67,6 +83,7 @@ pub struct Config {
     pub nat64_prefix: Option<String>,
     pub endpoint_v4: String,
     pub endpoint_v6: String,
+    pub endpoint_ports: Vec<u16>,
     pub endpoint_pub_key: String,
     pub license: String,
     pub id: String,
@@ -113,6 +130,7 @@ impl Config {
             nat64_prefix: opt("nat64_prefix"),
             endpoint_v4: req("endpoint_v4")?,
             endpoint_v6: req("endpoint_v6")?,
+            endpoint_ports: parse_ports_array(v.get("endpoint_ports")),
             endpoint_pub_key: req("endpoint_pub_key")?,
             license: req("license")?,
             id: req("id")?,
@@ -145,6 +163,19 @@ impl Config {
         fields.extend([
             ("endpoint_v4".into(), JsonValue::String(self.endpoint_v4.clone())),
             ("endpoint_v6".into(), JsonValue::String(self.endpoint_v6.clone())),
+        ]);
+        if !self.endpoint_ports.is_empty() {
+            fields.push((
+                "endpoint_ports".into(),
+                JsonValue::Array(
+                    self.endpoint_ports
+                        .iter()
+                        .map(|p| JsonValue::Number(f64::from(*p)))
+                        .collect(),
+                ),
+            ));
+        }
+        fields.extend([
             (
                 "endpoint_pub_key".into(),
                 JsonValue::String(self.endpoint_pub_key.clone()),
@@ -198,7 +229,7 @@ impl Config {
 
     /// Builds a clean `Config` from Cloudflare enrollment data, stripping trailing `:0` ports.
     pub fn from_account_data(account: &AccountData, token: &str, priv_key_der: &[u8]) -> Result<Self> {
-        let (ep_v4, ep_v6, endpoint_pub_key) = extract_peer_endpoints(account)?;
+        let (ep_v4, ep_v6, endpoint_ports, endpoint_pub_key) = extract_peer_endpoints(account)?;
 
         Ok(Self {
             private_key: crate::util::b64_encode(priv_key_der),
@@ -207,6 +238,7 @@ impl Config {
             nat64_prefix: None,
             endpoint_v4: ep_v4,
             endpoint_v6: ep_v6,
+            endpoint_ports,
             endpoint_pub_key,
             license: account.account.license.clone().unwrap_or_default(),
             id: account.id.clone(),
@@ -217,6 +249,23 @@ impl Config {
             wireguard: None,
             quic_migration: None,
         })
+    }
+
+    /// Refreshes endpoints, peer public key, tunnel IPs, and license from a `GET /v0/reg/{id}` response.
+    pub fn update_from_account_data(&mut self, account: &AccountData) -> Result<()> {
+        let (ep_v4, ep_v6, endpoint_ports, endpoint_pub_key) = extract_peer_endpoints(account)?;
+        self.endpoint_v4 = ep_v4;
+        self.endpoint_v6 = ep_v6;
+        if !endpoint_ports.is_empty() {
+            self.endpoint_ports = endpoint_ports;
+        }
+        self.endpoint_pub_key = endpoint_pub_key;
+        if let Some(ref lic) = account.account.license {
+            self.license = lic.clone();
+        }
+        self.ipv4 = account.config.interface.addresses.v4.clone();
+        self.ipv6 = account.config.interface.addresses.v6.clone();
+        Ok(())
     }
 
     /// Decodes the Base64-encoded EC private key into DER bytes.
@@ -263,12 +312,14 @@ impl WireGuardConfig {
         private_key: String,
         public_key: String,
     ) -> Result<Self> {
-        let (endpoint_v4, endpoint_v6, endpoint_pub_key) = extract_peer_endpoints(account)?;
+        let (endpoint_v4, endpoint_v6, endpoint_ports, endpoint_pub_key) =
+            extract_peer_endpoints(account)?;
         Ok(Self {
             private_key,
             public_key,
             endpoint_v4,
             endpoint_v6,
+            endpoint_ports,
             endpoint_pub_key,
             id: account.id.clone(),
             access_token: account.token.clone(),
@@ -276,10 +327,25 @@ impl WireGuardConfig {
             ipv6: account.config.interface.addresses.v6.clone(),
         })
     }
+
+    /// Refreshes endpoints, peer public key, and tunnel IPs from a `GET /v0/reg/{id}` response.
+    pub fn update_from_account_data(&mut self, account: &AccountData) -> Result<()> {
+        let (endpoint_v4, endpoint_v6, endpoint_ports, endpoint_pub_key) =
+            extract_peer_endpoints(account)?;
+        self.endpoint_v4 = endpoint_v4;
+        self.endpoint_v6 = endpoint_v6;
+        if !endpoint_ports.is_empty() {
+            self.endpoint_ports = endpoint_ports;
+        }
+        self.endpoint_pub_key = endpoint_pub_key;
+        self.ipv4 = account.config.interface.addresses.v4.clone();
+        self.ipv6 = account.config.interface.addresses.v6.clone();
+        Ok(())
+    }
 }
 
-/// Extracts IPv4, IPv6, and public key fields from the first peer in an account response.
-fn extract_peer_endpoints(account: &AccountData) -> Result<(String, String, String)> {
+/// Extracts IPv4, IPv6, ports, and public key fields from the first peer in an account response.
+fn extract_peer_endpoints(account: &AccountData) -> Result<(String, String, Vec<u16>, String)> {
     let peer = account
         .config
         .peers
@@ -289,8 +355,20 @@ fn extract_peer_endpoints(account: &AccountData) -> Result<(String, String, Stri
     Ok((
         strip_socket_port(&peer.endpoint.v4),
         strip_socket_port(&peer.endpoint.v6),
+        peer.endpoint.ports.clone(),
         peer.public_key.clone(),
     ))
+}
+
+fn parse_ports_array(val: Option<&JsonValue>) -> Vec<u16> {
+    val.and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_i64)
+                .filter_map(|n| u16::try_from(n).ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Strips the port suffix from a socket address string, falling back to bracket/port trimming.
@@ -319,6 +397,7 @@ mod tests {
             nat64_prefix: Some("2a01:4f9:c010:3f02:64::/96".into()),
             endpoint_v4: "162.159.192.1".into(),
             endpoint_v6: "2606:4700:d0::a29f:c001".into(),
+            endpoint_ports: vec![443, 8443],
             endpoint_pub_key: "-----BEGIN PUBLIC KEY-----\nZm9v\n-----END PUBLIC KEY-----".into(),
             license: "lic".into(),
             id: "id-1".into(),
@@ -331,6 +410,7 @@ mod tests {
                 public_key: "wgpub".into(),
                 endpoint_v4: "162.159.192.5:2408".into(),
                 endpoint_v6: "[2606:4700:d0::a29f:c005]:2408".into(),
+                endpoint_ports: vec![2408, 500],
                 endpoint_pub_key: "eppub".into(),
                 id: "wg-id".into(),
                 access_token: "wg-tok".into(),

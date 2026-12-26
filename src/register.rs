@@ -6,57 +6,66 @@ use boringtun::x25519::{PublicKey, StaticSecret};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use std::net::{IpAddr, SocketAddr};
+
 const API_HOST: &str = "api.cloudflareclient.com";
 const API_PORT: u16 = 443;
-const API_VERSION: &str = "v0a4471";
-const DEFAULT_USER_AGENT: &str = "WARP for Android";
-const CF_CLIENT_VERSION: &str = "a-6.35-4471";
+const API_VERSION: &str = "v0";
+const DEFAULT_USER_AGENT: &str = "okhttp/3.12.1";
+const CF_CLIENT_VERSION: &str = "linux-2026.9.3927.0";
+
+/// Controls how `register.rs` connects to Cloudflare's control-plane API (`IPv4`, `IPv6`, or pinned IP).
+#[derive(Debug, Clone, Default)]
+pub struct ApiTarget {
+    pub use_v6: bool,
+    pub api_ip: Option<String>,
+}
 
 struct Registration {
     key: String,
-    install_id: String,
-    fcm_token: String,
     tos: String,
+    device_type: String,
     model: String,
-    serial_number: String,
-    os_version: String,
-    key_type: String,
-    tunnel_type: String,
     locale: String,
+    key_type: Option<String>,
+    tunnel_type: Option<String>,
 }
 
 impl Registration {
     fn to_json_string(&self) -> String {
-        JsonValue::Object(vec![
+        let mut fields = vec![
             ("key".into(), JsonValue::String(self.key.clone())),
-            ("install_id".into(), JsonValue::String(self.install_id.clone())),
-            ("fcm_token".into(), JsonValue::String(self.fcm_token.clone())),
             ("tos".into(), JsonValue::String(self.tos.clone())),
+            ("type".into(), JsonValue::String(self.device_type.clone())),
             ("model".into(), JsonValue::String(self.model.clone())),
-            ("serial_number".into(), JsonValue::String(self.serial_number.clone())),
-            ("os_version".into(), JsonValue::String(self.os_version.clone())),
-            ("key_type".into(), JsonValue::String(self.key_type.clone())),
-            ("tunnel_type".into(), JsonValue::String(self.tunnel_type.clone())),
             ("locale".into(), JsonValue::String(self.locale.clone())),
-        ])
-        .to_string_compact()
+        ];
+        if let Some(kt) = &self.key_type {
+            fields.push(("key_type".into(), JsonValue::String(kt.clone())));
+        }
+        if let Some(tt) = &self.tunnel_type {
+            fields.push(("tunnel_type".into(), JsonValue::String(tt.clone())));
+        }
+        JsonValue::Object(fields).to_string_compact()
     }
 }
 
 struct DeviceUpdate {
     key: String,
-    key_type: String,
-    tunnel_type: String,
+    key_type: Option<String>,
+    tunnel_type: Option<String>,
     name: Option<String>,
 }
 
 impl DeviceUpdate {
     fn to_json_string(&self) -> String {
-        let mut fields = vec![
-            ("key".into(), JsonValue::String(self.key.clone())),
-            ("key_type".into(), JsonValue::String(self.key_type.clone())),
-            ("tunnel_type".into(), JsonValue::String(self.tunnel_type.clone())),
-        ];
+        let mut fields = vec![("key".into(), JsonValue::String(self.key.clone()))];
+        if let Some(kt) = &self.key_type {
+            fields.push(("key_type".into(), JsonValue::String(kt.clone())));
+        }
+        if let Some(tt) = &self.tunnel_type {
+            fields.push(("tunnel_type".into(), JsonValue::String(tt.clone())));
+        }
         if let Some(name) = &self.name {
             fields.push(("name".into(), JsonValue::String(name.clone())));
         }
@@ -95,6 +104,9 @@ pub struct Peer {
 pub struct Endpoint {
     pub v4: String,
     pub v6: String,
+    #[allow(dead_code)]
+    pub host: String,
+    pub ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -121,7 +133,8 @@ pub struct ErrorInfo {
 }
 
 impl AccountData {
-    fn from_json(v: &JsonValue) -> Result<Self> {
+    fn from_json(raw: &JsonValue) -> Result<Self> {
+        let v = raw.get("result").unwrap_or(raw);
         let req_str = |obj: &JsonValue, k: &str| {
             obj.get_str(k)
                 .map(str::to_string)
@@ -136,11 +149,23 @@ impl AccountData {
         let mut peers = Vec::with_capacity(peers_arr.len());
         for p in peers_arr {
             let ep_obj = p.get("endpoint").context("missing `peer.endpoint`")?;
+            let ports = ep_obj
+                .get("ports")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(JsonValue::as_i64)
+                        .filter_map(|n| u16::try_from(n).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
             peers.push(Peer {
                 public_key: req_str(p, "public_key")?,
                 endpoint: Endpoint {
                     v4: req_str(ep_obj, "v4")?,
                     v6: req_str(ep_obj, "v6")?,
+                    host: ep_obj.get_str("host").unwrap_or("").to_string(),
+                    ports,
                 },
             });
         }
@@ -183,9 +208,24 @@ impl ApiError {
     }
 }
 
-/// Registers a new WARP device account with Cloudflare's client API for MASQUE enrollment.
-pub async fn register(model: &str, locale: &str, jwt: Option<&str>) -> Result<AccountData> {
-    register_device(model, locale, &random_wg_pubkey(), jwt).await
+/// Registers a new MASQUE WARP device directly via `POST /v0/reg` in one step.
+pub async fn register_masque(
+    model: &str,
+    locale: &str,
+    pub_key_der: &[u8],
+    jwt: Option<&str>,
+    target: &ApiTarget,
+) -> Result<AccountData> {
+    let reg = Registration {
+        key: crate::util::b64_encode(pub_key_der),
+        tos: cf_time_string(),
+        device_type: "Linux".to_string(),
+        model: model.to_string(),
+        locale: locale.to_string(),
+        key_type: Some("secp256r1".to_string()),
+        tunnel_type: Some("masque".to_string()),
+    };
+    post_registration(&reg, jwt, target).await
 }
 
 /// Registers an independent WireGuard WARP device account and returns its account data and X25519 keypair.
@@ -193,10 +233,116 @@ pub async fn register_wireguard(
     model: &str,
     locale: &str,
     jwt: Option<&str>,
+    target: &ApiTarget,
 ) -> Result<(AccountData, String, String)> {
     let (priv_b64, pub_b64) = generate_wg_keypair();
-    let account = register_device(model, locale, &pub_b64, jwt).await?;
+    let reg = Registration {
+        key: pub_b64.clone(),
+        tos: cf_time_string(),
+        device_type: "Linux".to_string(),
+        model: model.to_string(),
+        locale: locale.to_string(),
+        key_type: None,
+        tunnel_type: None,
+    };
+    let account = post_registration(&reg, jwt, target).await?;
     Ok((account, priv_b64, pub_b64))
+}
+
+async fn post_registration(
+    reg: &Registration,
+    jwt: Option<&str>,
+    target: &ApiTarget,
+) -> Result<AccountData> {
+    let body = reg.to_json_string();
+    let path = format!("/{API_VERSION}/reg");
+    let mut extra = Vec::new();
+    if let Some(jwt) = jwt {
+        extra.push(("CF-Access-Jwt-Assertion", jwt));
+    }
+
+    let (status, resp_body) = send_cf_json_request("POST", &path, Some(&body), &extra, target)
+        .await
+        .context("registration request failed")?;
+    parse_account_response(status, &resp_body, "registration")
+}
+
+/// Fetches the latest device configuration, endpoints, and policy via `GET /v0/reg/{id}`.
+pub async fn get_device(id: &str, token: &str, target: &ApiTarget) -> Result<AccountData> {
+    let path = format!("/{API_VERSION}/reg/{id}");
+    let auth = format!("Bearer {token}");
+    let (status, resp_body) =
+        send_cf_json_request("GET", &path, None, &[("Authorization", &auth)], target)
+            .await
+            .context("config refresh request failed")?;
+    parse_account_response(status, &resp_body, "refresh")
+}
+
+/// Rotates a MASQUE P-256 public key on an existing registration via `PATCH /v0/reg/{id}`.
+pub async fn rotate_masque_key(
+    id: &str,
+    token: &str,
+    pub_key_der: &[u8],
+    target: &ApiTarget,
+) -> Result<AccountData> {
+    let update = DeviceUpdate {
+        key: crate::util::b64_encode(pub_key_der),
+        key_type: Some("secp256r1".to_string()),
+        tunnel_type: Some("masque".to_string()),
+        name: None,
+    };
+    patch_device(id, token, &update, target).await
+}
+
+/// Rotates a WireGuard X25519 public key on an existing registration via `PATCH /v0/reg/{id}`.
+pub async fn rotate_wireguard_key(
+    id: &str,
+    token: &str,
+    pub_key_b64: &str,
+    target: &ApiTarget,
+) -> Result<AccountData> {
+    let update = DeviceUpdate {
+        key: pub_key_b64.to_string(),
+        key_type: None,
+        tunnel_type: None,
+        name: None,
+    };
+    patch_device(id, token, &update, target).await
+}
+
+async fn patch_device(
+    id: &str,
+    token: &str,
+    update: &DeviceUpdate,
+    target: &ApiTarget,
+) -> Result<AccountData> {
+    let body = update.to_json_string();
+    let path = format!("/{API_VERSION}/reg/{id}");
+    let auth = format!("Bearer {token}");
+    let (status, resp_body) = send_cf_json_request(
+        "PATCH",
+        &path,
+        Some(&body),
+        &[("Authorization", &auth)],
+        target,
+    )
+    .await
+    .context("key rotation request failed")?;
+    parse_account_response(status, &resp_body, "key rotation")
+}
+
+/// Deletes an existing WARP device registration via `DELETE /v0/reg/{id}`.
+pub async fn delete_device(id: &str, token: &str, target: &ApiTarget) -> Result<()> {
+    let path = format!("/{API_VERSION}/reg/{id}");
+    let auth = format!("Bearer {token}");
+    let (status, resp_body) =
+        send_cf_json_request("DELETE", &path, None, &[("Authorization", &auth)], target)
+            .await
+            .context("delete device request failed")?;
+    if !(200..300).contains(&status) {
+        bail!("DELETE {path} failed: HTTP {status} - {resp_body}");
+    }
+    Ok(())
 }
 
 /// Generates an X25519 keypair and returns Base64-encoded private and public key strings.
@@ -208,39 +354,6 @@ pub fn generate_wg_keypair() -> (String, String) {
     let priv_b64 = crate::util::b64_encode(&secret.to_bytes());
     let pub_b64 = crate::util::b64_encode(public.as_bytes());
     (priv_b64, pub_b64)
-}
-
-/// Sends a device registration request to Cloudflare with the supplied Curve25519 public key.
-async fn register_device(
-    model: &str,
-    locale: &str,
-    wg_pubkey_b64: &str,
-    jwt: Option<&str>,
-) -> Result<AccountData> {
-    let reg = Registration {
-        key: wg_pubkey_b64.to_string(),
-        install_id: String::new(),
-        fcm_token: String::new(),
-        tos: cf_time_string(),
-        model: model.to_string(),
-        serial_number: random_android_serial(),
-        os_version: String::new(),
-        key_type: "curve25519".to_string(),
-        tunnel_type: "wireguard".to_string(),
-        locale: locale.to_string(),
-    };
-
-    let body = reg.to_json_string();
-    let path = format!("/{API_VERSION}/reg");
-    let mut extra = Vec::new();
-    if let Some(jwt) = jwt {
-        extra.push(("CF-Access-Jwt-Assertion", jwt));
-    }
-
-    let (status, resp_body) = send_cf_json_request("POST", &path, &body, &extra)
-        .await
-        .context("registration request failed")?;
-    parse_account_response(status, &resp_body, "registration")
 }
 
 /// Generates a P-256 ECDSA keypair and returns PKCS#8 private DER and SPKI public DER bytes.
@@ -258,52 +371,90 @@ pub fn generate_ec_keypair() -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((priv_key_der, pub_key_spki))
 }
 
-/// Enrolls a P-256 public key on an existing WARP account for MASQUE tunneling.
-pub async fn enroll_key(
-    account: &AccountData,
-    pub_key_der: &[u8],
-    device_name: Option<&str>,
-) -> Result<AccountData> {
-    let update = DeviceUpdate {
-        key: crate::util::b64_encode(pub_key_der),
-        key_type: "secp256r1".to_string(),
-        tunnel_type: "masque".to_string(),
-        name: device_name.map(String::from),
-    };
-
-    let body = update.to_json_string();
-    let path = format!("/{API_VERSION}/reg/{}", account.id);
-    let auth = format!("Bearer {}", account.token);
-    let (status, resp_body) =
-        send_cf_json_request("PATCH", &path, &body, &[("Authorization", &auth)])
-            .await
-            .context("enrollment request failed")?;
-
-    parse_account_response(status, &resp_body, "enrollment")
-}
-
 /// Sends a raw HTTP/1.1 JSON request over `BoringSSL` (`tokio-boring`) and returns `(status_code, body)`.
 async fn send_cf_json_request(
     method: &str,
     path: &str,
-    json_body: &str,
+    json_body: Option<&str>,
     extra_headers: &[(&str, &str)],
+    target: &ApiTarget,
 ) -> Result<(u16, String)> {
-    let tcp = TcpStream::connect((API_HOST, API_PORT))
+    let candidates: Vec<SocketAddr> = if let Some(ref ip_str) = target.api_ip {
+        let ip: IpAddr = ip_str
+            .parse()
+            .with_context(|| format!("invalid --api-ip '{ip_str}'"))?;
+        vec![SocketAddr::new(ip, API_PORT)]
+    } else {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((API_HOST, API_PORT)).await?.collect();
+        if target.use_v6 {
+            let v6s: Vec<SocketAddr> = addrs.into_iter().filter(|a| a.is_ipv6()).collect();
+            if v6s.is_empty() {
+                bail!("no IPv6 AAAA record resolved for {API_HOST}");
+            }
+            v6s
+        } else {
+            if addrs.is_empty() {
+                bail!("no DNS records resolved for {API_HOST}");
+            }
+            addrs
+        }
+    };
+
+    let mut last_err = None;
+    let mut tls_opt = None;
+    let max_tries = candidates.len().max(2).min(4);
+    for attempt in 0..max_tries {
+        let addr = candidates[attempt % candidates.len()];
+        let tcp = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            TcpStream::connect(addr),
+        )
         .await
-        .with_context(|| format!("failed to connect to {API_HOST}:{API_PORT}"))?;
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                last_err = Some(anyhow!("TCP connect to {addr} failed: {e}"));
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                continue;
+            }
+            Err(_) => {
+                last_err = Some(anyhow!("TCP connect to {addr} timed out"));
+                continue;
+            }
+        };
 
-    let mut connector = SslConnector::builder(SslMethod::tls())?;
-    #[cfg(windows)]
-    load_windows_root_certs(&mut connector);
-    #[cfg(not(windows))]
-    let _ = connector.set_default_verify_paths();
-    let ssl_cfg = connector.build().configure()?;
+        let mut connector = SslConnector::builder(SslMethod::tls())?;
+        #[cfg(windows)]
+        load_windows_root_certs(&mut connector);
+        #[cfg(not(windows))]
+        let _ = connector.set_default_verify_paths();
+        let ssl_cfg = connector.build().configure()?;
 
-    let mut tls = tokio_boring::connect(ssl_cfg, API_HOST, tcp)
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            tokio_boring::connect(ssl_cfg, API_HOST, tcp),
+        )
         .await
-        .map_err(|err| anyhow!("TLS handshake with {API_HOST} failed: {err}"))?;
+        {
+            Ok(Ok(stream)) => {
+                tls_opt = Some(stream);
+                break;
+            }
+            Ok(Err(err)) => {
+                last_err = Some(anyhow!("TLS handshake with {API_HOST} ({addr}) failed: {err}"));
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Err(_) => {
+                last_err = Some(anyhow!("TLS handshake with {API_HOST} ({addr}) timed out"));
+            }
+        }
+    }
 
+    let mut tls = tls_opt.ok_or_else(|| {
+        last_err.unwrap_or_else(|| anyhow!("failed to connect to {API_HOST}:{API_PORT}"))
+    })?;
+
+    let body = json_body.unwrap_or("");
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\n\
          Host: {API_HOST}\r\n\
@@ -311,15 +462,18 @@ async fn send_cf_json_request(
          CF-Client-Version: {CF_CLIENT_VERSION}\r\n\
          Content-Type: application/json; charset=UTF-8\r\n\
          Accept-Encoding: identity\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n",
-        json_body.len()
+         Connection: close\r\n"
     );
+    if json_body.is_some() {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
     for (k, v) in extra_headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
-    req.push_str(json_body);
+    if json_body.is_some() {
+        req.push_str(body);
+    }
 
     tls.write_all(req.as_bytes()).await?;
     tls.flush().await?;
@@ -397,24 +551,6 @@ fn parse_account_response(status: u16, body: &str, action: &str) -> Result<Accou
     AccountData::from_json(&val).with_context(|| format!("failed to parse {action} response"))
 }
 
-/// Generates a random Base64-encoded 32-byte WireGuard placeholder public key.
-fn random_wg_pubkey() -> String {
-    let mut key = [0u8; 32];
-    crate::util::rand_bytes(&mut key);
-    crate::util::b64_encode(&key)
-}
-
-/// Generates a random 8-byte hex-encoded Android serial number.
-fn random_android_serial() -> String {
-    let mut serial = [0u8; 8];
-    crate::util::rand_bytes(&mut serial);
-    let mut out = String::with_capacity(16);
-    for b in serial {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
 /// Formats the current UTC timestamp in the ISO-8601 format expected by Cloudflare.
 fn cf_time_string() -> String {
     let dur = std::time::SystemTime::now()
@@ -441,7 +577,7 @@ fn cf_time_string() -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + if month <= 2 { 1 } else { 0 };
 
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}+00:00")
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 /// Loads trusted root CA certificates from the Windows `ROOT` store into BoringSSL.
