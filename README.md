@@ -21,30 +21,28 @@ Minimal **7-crate** dependency footprint (`quiche`, `boring`, `tokio-boring`, `b
 ## Supported Transport Modes
 
 ### 1. Direct Modes (Explicit Protocol Flag Required)
-- **MASQUE HTTP/3 (`--h3`)**: QUIC/H3 with mTLS and Post-Quantum key exchange (`--no-pq` to disable).
-- **MASQUE HTTP/2 (`--h2`)**: TCP + BoringSSL `CONNECT-IP` (resilient when UDP/QUIC is blocked).
-  - *Conditional ALPN*: sends empty ALPN (`[]`) for the 4 official WARP SNIs (`consumer-masque.cloudflareclient.com`, `consumer-masque-proxy.cloudflareclient.com`, `zt-masque.cloudflareclient.com`, `zt-masque-proxy.cloudflareclient.com`) and `h2` ALPN for custom DPI-bypass SNIs.
-- **WARP WireGuard (`--wg`)**: implements Cloudflare's modern `0xC0` WireGuard format (`0xc1`/`0xc2`/`0xc4` message-type mask, 4-byte dynamic `session_affinity_tag`, random `mac2`, adaptive handshake tail padding, and unpadded `0xc4` data packets).
-- **Standard WireGuard (`--wg-legacy`, `--proton [CC]`, `--wg-conf <PATH>`)**:
-  - `--wg-legacy`: standard `0x01..0x04` WireGuard framing against WARP.
-  - `--proton [CC]`: connects directly using the offline cache in `proton.json` (randomly picks from `[CC]` if provided, or uses the active/saved server).
-  - `--wg-conf <PATH>`: connects using any standard `.conf` file via `boringtun`.
 
-### 2. Chaining, NAT64 & Migration over HTTP/2 (`--h2` Base)
-Without `--roam`, chained modes are **permanent** (`H2` stays open). With `--roam`, `H2` bootstraps the handshake and migrates/roams to the direct path:
+| Flag | Protocol / Target | Details |
+|---|---|---|
+| `--h3` | **WARP MASQUE HTTP/3** | QUIC/H3 with mTLS + Post-Quantum (`X25519MLKEM768`, disable with `--no-pq`) |
+| `--h2` | **WARP MASQUE HTTP/2** | TCP + BoringSSL `CONNECT-IP`; conditional ALPN (`[]` for the 4 official WARP SNIs, `h2` for custom SNIs) |
+| `--wg` | **WARP WireGuard (`0xC0`)** | Modern `0xc1`/`0xc2`/`0xc4` framing, 4-byte `session_affinity_tag`, random `mac2`, adaptive handshake padding |
+| `--wg-legacy` | **WARP WireGuard (Legacy)** | Standard `0x01..0x04` WireGuard framing against WARP |
+| `--proton [CC]` | **Proton WireGuard** | Direct connection from offline `proton.json` (random in `[CC]` if given, else active/saved server) |
+| `--wg-conf <PATH>` | **Custom `.conf` WireGuard** | Direct connection using any standard WireGuard `.conf` file via `boringtun` |
 
-- **Permanent 2-Tunnel Chain (`--h2 --proton [CC]` or `--h2 --wg-conf <PATH>`)**:
-  - Permanently tunnels Proton or `.conf` WireGuard inside `H2` (`H2 -> WG -> warp0`).
-- **2-Tunnel WireGuard Roaming (`--h2 --roam --proton [CC]` or `--h2 --roam --wg-conf <PATH>`)**:
-  - Performs the WireGuard handshake inside `H2`, then roams onto a direct OS UDP socket and closes `H2`.
-- **3-Tunnel WARP `0xC0` Roaming (`--h2 --roam --proton [CC] --wg`)**:
-  - Chains `H2 (1450) -> WG2 (1350) -> WARP-0xC0`, then roams `WARP-0xC0` onto a direct OS UDP socket and closes `H2` & `WG2`.
-- **3-Tunnel WARP QUIC/H3 Migration (`--h2 --roam --proton [CC] --h3`)**:
-  - Chains `H2 (1450) -> WG2 (1350) -> WARP H3` using `quic_migration` in `config.json` and a pre-bound `SwitchableRelay` OS `UdpSocket` for seamless passive NAT rebinding.
-- **NAT64 Chains (`--nat64 [IDX|CIDR]`)**:
-  - Permanent 2-tunnel: `--h2 --nat64 [IDX|CIDR] --wg` or `--h2 --nat64 [IDX|CIDR] --h3` (`H2 -> NAT64 -> WARP`).
-  - 3-tunnel migration: `--h2 --roam --proton [CC] --nat64 [IDX|CIDR] --h3` (`H2 -> WG2 -> NAT64 -> WARP H3`, migrating onto `H2 -> NAT64`).
-  - Omitting `[IDX|CIDR]` auto-tests all 6 built-in NAT64 providers and persists the working prefix in `config.json`.
+### 2. Chained, Roaming & NAT64 Modes (`--h2` Base)
+
+> Without `--roam`, chained modes stay **permanent** (`H2` remains open). With `--roam`, `H2` shields the handshake and migrates/roams to the direct path.
+
+| Flags | Tunnel Path | Behavior |
+|---|---|---|
+| `--h2 --proton [CC]` *(or `--wg-conf`)* | `H2 (1450) -> WG -> warp0` | **Permanent 2-tunnel chain**: all traffic stays inside `H2` |
+| `--h2 --roam --proton [CC]` *(or `--wg-conf`)* | `H2 -> WG -> Direct UDP` | **2-tunnel WG roaming**: handshakes over `H2`, then roams to direct OS UDP and closes `H2` |
+| `--h2 --roam --proton [CC] --wg` | `H2 (1450) -> WG2 (1350) -> WARP-0xC0 -> Direct UDP` | **3-tunnel WARP WG roaming**: chains through `WG2`, then roams `WARP-0xC0` to direct OS UDP |
+| `--h2 --roam --proton [CC] --h3` | `H2 (1450) -> WG2 (1350) -> WARP H3 -> Direct UDP` | **3-tunnel QUIC/H3 migration**: uses `quic_migration` + pre-bound `SwitchableRelay` for passive NAT rebinding |
+| `--h2 --nat64 [IDX\|CIDR] --wg` / `--h3` | `H2 -> NAT64 -> WARP (0xC0 or H3)` | **Permanent NAT64 chain**: omitting `[IDX\|CIDR]` auto-tests all 6 providers and saves the working prefix |
+| `--h2 --roam --proton [CC] --nat64 [IDX\|CIDR] --h3` | `H2 -> WG2 -> NAT64 -> WARP H3 -> H2+NAT64` | **3-tunnel NAT64 migration**: bootstraps over `WG2`, then migrates `WARP H3` onto `H2 -> NAT64` |
 
 ---
 
