@@ -15,27 +15,23 @@ Commands:
   refresh      Fetch latest endpoints, peer keys, and policy via GET /v0/reg/{id}
   rotate-keys  Rotate P-256 and X25519 keys in-place via PATCH /v0/reg/{id}
   scan         Scan Cloudflare Anycast endpoints for H2/TLS and/or WireGuard 0xC0
-  proton       Manage Proton VPN session (login, servers) without external tools
+  proton       Manage Proton VPN session (login, sync, select, logout)
   reset        Delete device registrations on Cloudflare and remove config.json
 
 Options (connect):
   -e, --endpoint <IP[:PORT]>       Override endpoint address
   -4, --ipv4                       Force IPv4 endpoint (ignore saved IPv6 endpoint)
   -6, --ipv6                       Force IPv6 endpoint (ignore saved IPv4 endpoint)
-      --h2                         Use HTTP/2 over TCP + BoringSSL
+      --h3                         Use MASQUE HTTP/3 (QUIC) to WARP
+      --h2                         Use HTTP/2 over TCP + BoringSSL to WARP
       --wg                         Use WireGuard (WARP 0xC0)
-      --wg-legacy                  Use legacy WireGuard framing (0x01..0x04)
+      --wg-legacy                  Use standard WireGuard framing (0x01..0x04)
       --wg-conf <PATH>             Use WireGuard with a standard .conf file
-      --proton                     Use saved Proton VPN session (proton.json) as WireGuard hop
-      --proton-country <CC>        Select Proton exit country code (e.g. NL, US, JP)
-      --proton-server <NAME>       Select specific Proton server (e.g. NL-FREE#15)
+      --proton [CC]                Use Proton VPN session (random in [CC] or saved server)
       --insecure                   Skip endpoint SPKI public key pinning in H2
       --no-pq                      Disable Post-Quantum key exchange
-      --roam                       Mode 4: H2 -> WG .conf -> direct OS UDP
-      --h3                         Mode 3: H2 -> WG .conf -> WARP H3 -> direct OS UDP
-      --nat64                      Chain H2 -> NAT64 -> WARP (WG or H3)
-      --nat64-prefix <IDX|CIDR>    Select NAT64 provider index (1..6) or /96 prefix
-      --nat64-test                 Benchmark all NAT64 providers and print working ones
+      --roam                       Enable migration/roaming in chained modes (without it: permanent)
+      --nat64 [IDX|CIDR]           Chain H2 -> NAT64 -> WARP (auto-tries all or picks 1..6/CIDR)
       --warp-endpoint <IP[:PORT]>  Override WARP endpoint in 3-tunnel mode
       --sni <HOSTNAME>             Set and persist custom TLS SNI hostname
       --cover-file <PATH>          Replay Protocol 19 (.hex/.bin) cover on direct UDP
@@ -43,29 +39,24 @@ Options (connect):
   -h, --help                       Print help
   -V, --version                    Print version
 
-Options (register / refresh / rotate-keys / reset):
-  -f, --force                      Overwrite an existing config.json file (register)
-  -6, --ipv6                       Connect to api.cloudflareclient.com over IPv6
-      --api-ip <IP>                Connect to a specific API IP instead of DNS
-      --local-only                 Only delete local config.json without API DELETE (reset)
+Options (register):
+  -f, --force                      Overwrite an existing config.json file
 
 Options (scan):
-  -4, --ipv4                       Scan IPv4 Anycast ranges only (default: both IPv4 & IPv6)
-  -6, --ipv6                       Scan IPv6 Anycast ranges only (default: both IPv4 & IPv6)
-      --h2                         Scan MASQUE H2/TLS endpoints (default)
-      --wg                         Scan WireGuard 0xC0 endpoints
-      --all                        Scan both H2/TLS and WireGuard 0xC0 endpoints
-      --limit <N>                  Maximum candidate endpoints per protocol (default: 40)
-      --save                       Save fastest H2 endpoint to config.json
+      --h2                         Scan MASQUE H2/TLS endpoints (default, IPv4+IPv6)
+      --wg                         Scan WireGuard 0xC0 endpoints (IPv4+IPv6)
+      --all                        Scan both H2/TLS and WireGuard 0xC0 endpoints (IPv4+IPv6)
+      --limit <N>                  Maximum candidate endpoints per protocol (persisted in endpoints.json)
 
 Examples:
-  warp-lite connect
+  warp-lite connect --h3
   warp-lite connect --h2 --insecure -e [2606:4700:103::2]:443
-  warp-lite connect --h2 --wg-conf wg0.conf --wg --insecure -e [2606:4700:103::2]:443
+  warp-lite connect --h2 --proton NL --roam --insecure
   warp-lite register --force
-  warp-lite refresh -6
+  warp-lite refresh
   warp-lite rotate-keys
-  warp-lite scan --all --save";
+  warp-lite reset
+  warp-lite scan --all --limit 60";
 
 /// Holds parsed CLI options for establishing a tunnel connection.
 pub struct ConnectArgs {
@@ -78,14 +69,12 @@ pub struct ConnectArgs {
     pub wg_conf: Option<String>,
     pub proton: bool,
     pub proton_country: Option<String>,
-    pub proton_server: Option<String>,
     pub insecure: bool,
     pub no_pq: bool,
     pub roam: bool,
     pub h3: bool,
     pub nat64: bool,
     pub nat64_prefix: Option<String>,
-    pub nat64_test: bool,
     pub warp_endpoint: Option<String>,
     pub sni: Option<String>,
     pub cover_file: Option<String>,
@@ -106,13 +95,11 @@ impl Default for ConnectArgs {
             wg_conf: None,
             proton: false,
             proton_country: None,
-            proton_server: None,
             insecure: false,
             no_pq: false,
             roam: false,
             nat64: false,
             nat64_prefix: None,
-            nat64_test: false,
             warp_endpoint: None,
             sni: None,
             cover_file: None,
@@ -124,30 +111,17 @@ impl Default for ConnectArgs {
 enum ParsedCommand {
     Help,
     Version,
-    Reset {
-        target: register::ApiTarget,
-        local_only: bool,
-    },
+    Reset,
     Register {
         force: bool,
-        target: register::ApiTarget,
     },
-    Refresh {
-        target: register::ApiTarget,
-    },
-    RotateKeys {
-        target: register::ApiTarget,
-    },
+    Refresh,
+    RotateKeys,
     Scan(scan::ScanArgs),
     Proton {
         sub: String,
         country: Option<String>,
-        server: Option<String>,
-        free_only: bool,
-        refresh: bool,
-        local_only: bool,
-        family: crate::providers::proton::ApiFamily,
-        api_ip: Option<String>,
+        prefer_ipv6_opt: Option<bool>,
     },
     Connect(ConnectArgs),
 }
@@ -174,7 +148,7 @@ fn parse_cli_args() -> Result<ParsedCommand> {
 
 fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
     if raw.is_empty() {
-        return Ok(ParsedCommand::Connect(ConnectArgs::default()));
+        return Ok(ParsedCommand::Help);
     }
 
     let mut idx = 0usize;
@@ -183,64 +157,42 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
         "-h" | "--help" => return Ok(ParsedCommand::Help),
         "-V" | "--version" => return Ok(ParsedCommand::Version),
         "reset" => {
-            let mut target = register::ApiTarget::default();
-            let mut local_only = false;
-            let mut i = 1usize;
-            while i < raw.len() {
-                let token = raw[i].as_str();
-                let (flag, inline_val) = match token.split_once('=') {
-                    Some((k, v)) if k.starts_with("--") => (k, Some(v)),
-                    _ => (token, None),
-                };
-                match flag {
-                    "-h" | "--help" => return Ok(ParsedCommand::Help),
-                    "-6" | "--ipv6" => target.use_v6 = true,
-                    "--api-ip" => {
-                        target.api_ip = Some(next_arg_value(&raw, &mut i, inline_val, flag)?);
-                    }
-                    "--local-only" => local_only = true,
-                    other => bail!("unexpected argument '{other}' for `reset`"),
+            if let Some(arg) = raw.get(1).map(String::as_str) {
+                if arg == "-h" || arg == "--help" {
+                    return Ok(ParsedCommand::Help);
                 }
-                i += 1;
+                bail!("unexpected argument '{arg}' for `reset`");
             }
-            return Ok(ParsedCommand::Reset { target, local_only });
+            return Ok(ParsedCommand::Reset);
         }
         "register" => {
             let mut force = false;
-            let mut target = register::ApiTarget::default();
-            let mut i = 1usize;
-            while i < raw.len() {
-                let token = raw[i].as_str();
-                let (flag, inline_val) = match token.split_once('=') {
-                    Some((k, v)) if k.starts_with("--") => (k, Some(v)),
-                    _ => (token, None),
-                };
-                match flag {
+            for arg in raw.iter().skip(1).map(String::as_str) {
+                match arg {
                     "-f" | "--force" => force = true,
-                    "-6" | "--ipv6" => target.use_v6 = true,
-                    "--api-ip" => {
-                        target.api_ip = Some(next_arg_value(&raw, &mut i, inline_val, flag)?);
-                    }
                     "-h" | "--help" => return Ok(ParsedCommand::Help),
                     other => bail!("unexpected argument '{other}' for `register`"),
                 }
-                i += 1;
             }
-            return Ok(ParsedCommand::Register { force, target });
+            return Ok(ParsedCommand::Register { force });
         }
         "refresh" => {
-            let target = parse_api_target_args(&raw[1..], "refresh")?;
-            return Ok(match target {
-                Some(t) => ParsedCommand::Refresh { target: t },
-                None => ParsedCommand::Help,
-            });
+            if let Some(arg) = raw.get(1).map(String::as_str) {
+                if arg == "-h" || arg == "--help" {
+                    return Ok(ParsedCommand::Help);
+                }
+                bail!("unexpected argument '{arg}' for `refresh`");
+            }
+            return Ok(ParsedCommand::Refresh);
         }
         "rotate-keys" => {
-            let target = parse_api_target_args(&raw[1..], "rotate-keys")?;
-            return Ok(match target {
-                Some(t) => ParsedCommand::RotateKeys { target: t },
-                None => ParsedCommand::Help,
-            });
+            if let Some(arg) = raw.get(1).map(String::as_str) {
+                if arg == "-h" || arg == "--help" {
+                    return Ok(ParsedCommand::Help);
+                }
+                bail!("unexpected argument '{arg}' for `rotate-keys`");
+            }
+            return Ok(ParsedCommand::RotateKeys);
         }
         "scan" => {
             let mut sargs = scan::ScanArgs::default();
@@ -253,15 +205,12 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
                 };
                 match flag {
                     "-h" | "--help" => return Ok(ParsedCommand::Help),
-                    "-4" | "--ipv4" => sargs.family = scan::ScanFamily::V4,
-                    "-6" | "--ipv6" => sargs.family = scan::ScanFamily::V6,
                     "--h2" => sargs.proto = scan::ScanProto::H2,
                     "--wg" => sargs.proto = scan::ScanProto::Wg,
                     "--all" => sargs.proto = scan::ScanProto::All,
-                    "--save" => sargs.save = true,
                     "--limit" => {
                         let s = next_arg_value(&raw, &mut i, inline_val, flag)?;
-                        sargs.limit = s.parse().map_err(|_| anyhow!("invalid --limit '{s}'"))?;
+                        sargs.limit = Some(s.parse().map_err(|_| anyhow!("invalid --limit '{s}'"))?);
                     }
                     other => bail!("unexpected argument '{other}' for `scan`"),
                 }
@@ -271,69 +220,31 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
         }
         "proton" => {
             if raw.len() < 2 {
-                bail!("usage: warp-lite proton <login|servers|select|resolve-v6|logout> [OPTIONS]");
+                bail!("usage: warp-lite proton <login|sync|select|logout> [OPTIONS]");
             }
             let sub = raw[1].clone();
-            if sub != "login"
-                && sub != "servers"
-                && sub != "select"
-                && sub != "resolve-v6"
-                && sub != "logout"
-            {
+            if sub != "login" && sub != "sync" && sub != "select" && sub != "logout" {
                 bail!(
-                    "unknown proton subcommand '{sub}' (expected `login`, `servers`, `select`, `resolve-v6`, or `logout`)"
+                    "unknown proton subcommand '{sub}' (expected `login`, `sync`, `select`, or `logout`)"
                 );
             }
             let mut country = None;
-            let mut server = None;
-            let mut free_only = false;
-            let mut refresh = false;
-            let mut local_only = false;
-            let mut family = crate::providers::proton::ApiFamily::Auto;
-            let mut api_ip = None;
-            let mut i = 2usize;
-            while i < raw.len() {
-                let token = raw[i].as_str();
-                let (flag, inline_val) = match token.split_once('=') {
-                    Some((k, v)) if k.starts_with("--") => (k, Some(v)),
-                    _ => (token, None),
-                };
-                match flag {
+            let mut prefer_ipv6_opt = None;
+            for token in raw.iter().skip(2).map(String::as_str) {
+                match token {
                     "-h" | "--help" => return Ok(ParsedCommand::Help),
-                    "--country" | "-c" => {
-                        country = Some(next_arg_value(&raw, &mut i, inline_val, flag)?);
-                    }
-                    "--server" | "-s" => {
-                        server = Some(next_arg_value(&raw, &mut i, inline_val, flag)?);
-                    }
-                    "--free" => free_only = true,
-                    "--refresh" => refresh = true,
-                    "--local-only" => local_only = true,
-                    "-4" | "--ipv4" => family = crate::providers::proton::ApiFamily::V4Only,
-                    "-6" | "--ipv6" => family = crate::providers::proton::ApiFamily::V6Only,
-                    "--api-ip" => {
-                        api_ip = Some(next_arg_value(&raw, &mut i, inline_val, flag)?);
-                    }
-                    other
-                        if !other.starts_with('-')
-                            && (sub == "servers" || sub == "select" || sub == "resolve-v6")
-                            && country.is_none() =>
-                    {
+                    "-4" | "--ipv4" if sub == "select" => prefer_ipv6_opt = Some(false),
+                    "-6" | "--ipv6" if sub == "select" => prefer_ipv6_opt = Some(true),
+                    other if !other.starts_with('-') && sub == "select" && country.is_none() => {
                         country = Some(other.to_string());
                     }
                     other => bail!("unexpected argument '{other}' for `proton {sub}`"),
                 }
-                i += 1;
             }
             return Ok(ParsedCommand::Proton {
                 sub,
                 country,
-                server,
-                free_only,
-                refresh,
-                local_only,
-                family,
-                api_ip,
+                prefer_ipv6_opt,
             });
         }
         "connect" => idx = 1,
@@ -361,24 +272,32 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
             "--wg-conf" => {
                 out.wg_conf = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
             }
-            "--proton" => out.proton = true,
-            "--proton-country" => {
+            "--proton" => {
                 out.proton = true;
-                out.proton_country = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
-            }
-            "--proton-server" => {
-                out.proton = true;
-                out.proton_server = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+                if let Some(v) = inline_val {
+                    out.proton_country = Some(v.to_string());
+                } else if let Some(next) = raw.get(idx + 1) {
+                    if !next.starts_with('-') {
+                        out.proton_country = Some(next.clone());
+                        idx += 1;
+                    }
+                }
             }
             "--insecure" => out.insecure = true,
             "--no-pq" => out.no_pq = true,
             "--roam" => out.roam = true,
             "--h3" => out.h3 = true,
-            "--nat64" => out.nat64 = true,
-            "--nat64-prefix" => {
-                out.nat64_prefix = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+            "--nat64" => {
+                out.nat64 = true;
+                if let Some(v) = inline_val {
+                    out.nat64_prefix = Some(v.to_string());
+                } else if let Some(next) = raw.get(idx + 1) {
+                    if !next.starts_with('-') {
+                        out.nat64_prefix = Some(next.clone());
+                        idx += 1;
+                    }
+                }
             }
-            "--nat64-test" => out.nat64_test = true,
             "--warp-endpoint" => {
                 out.warp_endpoint = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
             }
@@ -406,6 +325,15 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
     if out.ipv4 && out.ipv6 {
         bail!("cannot combine -4/--ipv4 with -6/--ipv6");
     }
+    if !out.h3
+        && !out.h2
+        && !out.wg
+        && !out.wg_legacy
+        && !out.proton
+        && out.wg_conf.is_none()
+    {
+        bail!("missing protocol flag for `connect` (use --h3, --h2, --wg, --wg-legacy, --proton [CC], or --wg-conf <PATH>)");
+    }
 
     Ok(ParsedCommand::Connect(out))
 }
@@ -421,20 +349,20 @@ pub async fn handle_cli(config_path: &str) -> Result<Option<ConnectArgs>> {
             println!("warp-lite {}", env!("CARGO_PKG_VERSION"));
             Ok(None)
         }
-        ParsedCommand::Reset { target, local_only } => {
-            reset_config(config_path, &target, local_only).await?;
+        ParsedCommand::Reset => {
+            reset_config(config_path).await?;
             Ok(None)
         }
-        ParsedCommand::Register { force, target } => {
-            register_device(config_path, force, &target).await?;
+        ParsedCommand::Register { force } => {
+            register_device(config_path, force).await?;
             Ok(None)
         }
-        ParsedCommand::Refresh { target } => {
-            refresh_config(config_path, &target).await?;
+        ParsedCommand::Refresh => {
+            refresh_config(config_path).await?;
             Ok(None)
         }
-        ParsedCommand::RotateKeys { target } => {
-            rotate_keys(config_path, &target).await?;
+        ParsedCommand::RotateKeys => {
+            rotate_keys(config_path).await?;
             Ok(None)
         }
         ParsedCommand::Scan(sargs) => {
@@ -444,58 +372,24 @@ pub async fn handle_cli(config_path: &str) -> Result<Option<ConnectArgs>> {
         ParsedCommand::Proton {
             sub,
             country,
-            server,
-            free_only,
-            refresh,
-            local_only,
-            family,
-            api_ip,
+            prefer_ipv6_opt,
         } => {
             match sub.as_str() {
                 "login" => {
-                    crate::providers::proton::run_proton_login(
-                        country.as_deref(),
-                        free_only,
-                        family,
-                        api_ip.as_deref(),
-                    )
-                    .await?;
+                    crate::providers::proton::run_proton_login().await?;
                 }
-                "servers" => {
-                    crate::providers::proton::run_proton_servers(
-                        country.as_deref(),
-                        free_only,
-                        refresh,
-                        family,
-                        api_ip.as_deref(),
-                    )
-                    .await?;
-                }
-                "resolve-v6" => {
-                    crate::providers::proton::run_proton_resolve_v6(
-                        country.as_deref(),
-                        refresh,
-                    )
-                    .await?;
+                "sync" => {
+                    crate::providers::proton::run_proton_sync().await?;
                 }
                 "select" => {
                     crate::providers::proton::run_proton_select(
                         country.as_deref(),
-                        server.as_deref(),
-                        free_only,
-                        refresh,
-                        family,
-                        api_ip.as_deref(),
+                        prefer_ipv6_opt,
                     )
                     .await?;
                 }
                 "logout" => {
-                    crate::providers::proton::run_proton_logout(
-                        local_only,
-                        family,
-                        api_ip.as_deref(),
-                    )
-                    .await?;
+                    crate::providers::proton::run_proton_logout().await?;
                 }
                 _ => unreachable!(),
             }
@@ -505,59 +399,31 @@ pub async fn handle_cli(config_path: &str) -> Result<Option<ConnectArgs>> {
     }
 }
 
-fn parse_api_target_args(args: &[String], cmd: &str) -> Result<Option<register::ApiTarget>> {
-    let mut target = register::ApiTarget::default();
-    let mut i = 0usize;
-    while i < args.len() {
-        let token = args[i].as_str();
-        let (flag, inline_val) = match token.split_once('=') {
-            Some((k, v)) if k.starts_with("--") => (k, Some(v)),
-            _ => (token, None),
-        };
-        match flag {
-            "-h" | "--help" => return Ok(None),
-            "-6" | "--ipv6" => target.use_v6 = true,
-            "--api-ip" => {
-                target.api_ip = Some(next_arg_value(args, &mut i, inline_val, flag)?);
-            }
-            other => bail!("unexpected argument '{other}' for `{cmd}`"),
-        }
-        i += 1;
-    }
-    Ok(Some(target))
-}
-
-/// Removes an existing configuration file and optionally deregisters its devices on Cloudflare.
-async fn reset_config(
-    config_path: &str,
-    target: &register::ApiTarget,
-    local_only: bool,
-) -> Result<()> {
+/// Removes an existing configuration file and deregisters its devices on Cloudflare.
+async fn reset_config(config_path: &str) -> Result<()> {
     if !Path::new(config_path).exists() {
         println!("[CLI] No existing {config_path} found.");
         return Ok(());
     }
 
-    if !local_only {
-        if let Ok(cfg) = config::Config::load_from_file(config_path) {
-            for (label, id, tok) in [
-                ("MASQUE", cfg.id.as_str(), cfg.access_token.as_str()),
-                (
-                    "WireGuard",
-                    cfg.wireguard.as_ref().map(|w| w.id.as_str()).unwrap_or(""),
-                    cfg.wireguard.as_ref().map(|w| w.access_token.as_str()).unwrap_or(""),
-                ),
-                (
-                    "quic_migration",
-                    cfg.quic_migration.as_ref().map(|q| q.id.as_str()).unwrap_or(""),
-                    cfg.quic_migration.as_ref().map(|q| q.access_token.as_str()).unwrap_or(""),
-                ),
-            ] {
-                if !id.is_empty() && !tok.is_empty() {
-                    match register::delete_device(id, tok, target).await {
-                        Ok(()) => println!("[RESET] Deleted {label} device {id} on Cloudflare."),
-                        Err(err) => eprintln!("[RESET] Warning: failed to delete {label} {id}: {err}"),
-                    }
+    if let Ok(cfg) = config::Config::load_from_file(config_path) {
+        for (label, id, tok) in [
+            ("MASQUE", cfg.id.as_str(), cfg.access_token.as_str()),
+            (
+                "WireGuard",
+                cfg.wireguard.as_ref().map(|w| w.id.as_str()).unwrap_or(""),
+                cfg.wireguard.as_ref().map(|w| w.access_token.as_str()).unwrap_or(""),
+            ),
+            (
+                "quic_migration",
+                cfg.quic_migration.as_ref().map(|q| q.id.as_str()).unwrap_or(""),
+                cfg.quic_migration.as_ref().map(|q| q.access_token.as_str()).unwrap_or(""),
+            ),
+        ] {
+            if !id.is_empty() && !tok.is_empty() {
+                match register::delete_device(id, tok).await {
+                    Ok(()) => println!("[RESET] Deleted {label} device {id} on Cloudflare."),
+                    Err(err) => eprintln!("[RESET] Warning: failed to delete {label} {id}: {err}"),
                 }
             }
         }
@@ -569,23 +435,19 @@ async fn reset_config(
 }
 
 /// Registers new MASQUE and WireGuard WARP profiles via `/v0/reg` and saves them into `config_path`.
-async fn register_device(
-    config_path: &str,
-    force: bool,
-    target: &register::ApiTarget,
-) -> Result<()> {
+async fn register_device(config_path: &str, force: bool) -> Result<()> {
     if Path::new(config_path).exists() && !force {
         bail!("{config_path} already exists. Use `register --force` to overwrite it.");
     }
 
     println!("[REGISTER] Registering MASQUE profile via /v0/reg (secp256r1)...");
     let (priv_key_der, pub_key_der) = register::generate_ec_keypair()?;
-    let account = register::register_masque("PC", "en_US", &pub_key_der, None, target).await?;
+    let account = register::register_masque("PC", "en_US", &pub_key_der, None).await?;
     let mut new_cfg =
         config::Config::from_account_data(&account, &account.token, &priv_key_der)?;
 
     println!("[REGISTER] Creating independent WireGuard registration via /v0/reg...");
-    match register::register_wireguard("PC", "en_US", None, target).await {
+    match register::register_wireguard("PC", "en_US", None).await {
         Ok((wg_account, wg_priv_key, wg_pub_key)) => {
             new_cfg.wireguard = Some(config::WireGuardConfig::from_account_data(
                 &wg_account,
@@ -601,7 +463,7 @@ async fn register_device(
     }
 
     println!("[REGISTER] Creating independent MASQUE profile (`quic_migration`)...");
-    match register_masque_profile(target).await {
+    match register_masque_profile().await {
         Ok(mig_cfg) => {
             new_cfg.quic_migration = Some(Box::new(mig_cfg));
         }
@@ -617,18 +479,18 @@ async fn register_device(
     Ok(())
 }
 
-async fn register_masque_profile(target: &register::ApiTarget) -> Result<config::Config> {
+async fn register_masque_profile() -> Result<config::Config> {
     let (priv_key_der, pub_key_der) = register::generate_ec_keypair()?;
-    let account = register::register_masque("PC", "en_US", &pub_key_der, None, target).await?;
+    let account = register::register_masque("PC", "en_US", &pub_key_der, None).await?;
     config::Config::from_account_data(&account, &account.token, &priv_key_der)
 }
 
 /// Refreshes endpoints, peer keys, and tunnel IPs from `GET /v0/reg/{id}`.
-async fn refresh_config(config_path: &str, target: &register::ApiTarget) -> Result<()> {
+async fn refresh_config(config_path: &str) -> Result<()> {
     let mut cfg = config::Config::load_from_file(config_path)?;
 
     println!("[REFRESH] Fetching MASQUE config via GET /v0/reg/{}...", cfg.id);
-    let main_acc = register::get_device(&cfg.id, &cfg.access_token, target).await?;
+    let main_acc = register::get_device(&cfg.id, &cfg.access_token).await?;
     cfg.update_from_account_data(&main_acc)?;
     println!(
         "[REFRESH] MASQUE endpoints: v4={}, v6={}, ports={:?}",
@@ -636,7 +498,7 @@ async fn refresh_config(config_path: &str, target: &register::ApiTarget) -> Resu
     );
 
     if let Some(ref mut wg) = cfg.wireguard {
-        match register::get_device(&wg.id, &wg.access_token, target).await {
+        match register::get_device(&wg.id, &wg.access_token).await {
             Ok(wg_acc) => {
                 wg.update_from_account_data(&wg_acc)?;
                 println!(
@@ -649,7 +511,7 @@ async fn refresh_config(config_path: &str, target: &register::ApiTarget) -> Resu
     }
 
     if let Some(ref mut qm) = cfg.quic_migration {
-        match register::get_device(&qm.id, &qm.access_token, target).await {
+        match register::get_device(&qm.id, &qm.access_token).await {
             Ok(qm_acc) => {
                 qm.update_from_account_data(&qm_acc)?;
                 println!("[REFRESH] Refreshed `quic_migration` profile.");
@@ -664,20 +526,20 @@ async fn refresh_config(config_path: &str, target: &register::ApiTarget) -> Resu
 }
 
 /// Rotates P-256 and X25519 keys in-place via `PATCH /v0/reg/{id}` while keeping the same account.
-async fn rotate_keys(config_path: &str, target: &register::ApiTarget) -> Result<()> {
+async fn rotate_keys(config_path: &str) -> Result<()> {
     let mut cfg = config::Config::load_from_file(config_path)?;
 
     println!("[ROTATE] Rotating MASQUE P-256 key via PATCH /v0/reg/{}...", cfg.id);
     let (new_priv_der, new_pub_der) = register::generate_ec_keypair()?;
     let main_acc =
-        register::rotate_masque_key(&cfg.id, &cfg.access_token, &new_pub_der, target).await?;
+        register::rotate_masque_key(&cfg.id, &cfg.access_token, &new_pub_der).await?;
     cfg.private_key = crate::util::b64_encode(&new_priv_der);
     cfg.update_from_account_data(&main_acc)?;
     println!("[ROTATE] MASQUE key rotated successfully.");
 
     if let Some(ref mut wg) = cfg.wireguard {
         let (new_wg_priv, new_wg_pub) = register::generate_wg_keypair();
-        match register::rotate_wireguard_key(&wg.id, &wg.access_token, &new_wg_pub, target).await {
+        match register::rotate_wireguard_key(&wg.id, &wg.access_token, &new_wg_pub).await {
             Ok(wg_acc) => {
                 wg.private_key = new_wg_priv;
                 wg.public_key = new_wg_pub;
@@ -690,7 +552,7 @@ async fn rotate_keys(config_path: &str, target: &register::ApiTarget) -> Result<
 
     if let Some(ref mut qm) = cfg.quic_migration {
         let (qm_priv, qm_pub) = register::generate_ec_keypair()?;
-        match register::rotate_masque_key(&qm.id, &qm.access_token, &qm_pub, target).await {
+        match register::rotate_masque_key(&qm.id, &qm.access_token, &qm_pub).await {
             Ok(qm_acc) => {
                 qm.private_key = crate::util::b64_encode(&qm_priv);
                 qm.update_from_account_data(&qm_acc)?;
@@ -740,44 +602,41 @@ mod tests {
         }
 
         assert!(matches!(
-            parse_cli_args_from(&s(&["register", "--force", "-6"])).unwrap(),
-            ParsedCommand::Register {
-                force: true,
-                target: register::ApiTarget { use_v6: true, .. }
-            }
+            parse_cli_args_from(&s(&["register", "--force"])).unwrap(),
+            ParsedCommand::Register { force: true }
         ));
+        assert!(parse_cli_args_from(&s(&["register", "-6"])).is_err());
         assert!(matches!(
-            parse_cli_args_from(&s(&["refresh", "--api-ip", "162.159.198.2"])).unwrap(),
-            ParsedCommand::Refresh {
-                target: register::ApiTarget { api_ip: Some(_), .. }
-            }
+            parse_cli_args_from(&s(&["refresh"])).unwrap(),
+            ParsedCommand::Refresh
         ));
+        assert!(parse_cli_args_from(&s(&["refresh", "--api-ip", "162.159.198.2"])).is_err());
         assert!(matches!(
             parse_cli_args_from(&s(&["rotate-keys"])).unwrap(),
-            ParsedCommand::RotateKeys { .. }
+            ParsedCommand::RotateKeys
         ));
         assert!(matches!(
-            parse_cli_args_from(&s(&["scan", "--all", "--save", "-6", "--limit", "12"])).unwrap(),
+            parse_cli_args_from(&s(&["scan", "--all", "--limit", "12"])).unwrap(),
             ParsedCommand::Scan(scan::ScanArgs {
                 proto: scan::ScanProto::All,
-                family: scan::ScanFamily::V6,
-                limit: 12,
-                save: true,
+                limit: Some(12),
                 ..
             })
         ));
         assert!(matches!(
-            parse_cli_args_from(&s(&["scan", "--wg", "-4"])).unwrap(),
+            parse_cli_args_from(&s(&["scan", "--wg"])).unwrap(),
             ParsedCommand::Scan(scan::ScanArgs {
                 proto: scan::ScanProto::Wg,
-                family: scan::ScanFamily::V4,
                 ..
             })
         ));
+        assert!(parse_cli_args_from(&s(&["scan", "-4"])).is_err());
+        assert!(parse_cli_args_from(&s(&["scan", "--save"])).is_err());
         assert!(matches!(
-            parse_cli_args_from(&s(&["reset", "--local-only"])).unwrap(),
-            ParsedCommand::Reset { local_only: true, .. }
+            parse_cli_args_from(&s(&["reset"])).unwrap(),
+            ParsedCommand::Reset
         ));
+        assert!(parse_cli_args_from(&s(&["reset", "--local-only"])).is_err());
         assert!(matches!(
             parse_cli_args_from(&s(&["connect", "-4", "--h2"])).unwrap(),
             ParsedCommand::Connect(ConnectArgs {
@@ -787,6 +646,50 @@ mod tests {
                 ..
             })
         ));
+        assert!(matches!(
+            parse_cli_args_from(&s(&["connect", "--h3"])).unwrap(),
+            ParsedCommand::Connect(ConnectArgs { h3: true, .. })
+        ));
+        assert!(matches!(
+            parse_cli_args_from(&s(&["connect", "--proton", "NL", "--h2"])).unwrap(),
+            ParsedCommand::Connect(ConnectArgs {
+                proton: true,
+                h2: true,
+                proton_country: Some(ref cc),
+                ..
+            }) if cc == "NL"
+        ));
+        assert!(matches!(
+            parse_cli_args_from(&s(&["connect", "--proton", "-6"])).unwrap(),
+            ParsedCommand::Connect(ConnectArgs {
+                proton: true,
+                ipv6: true,
+                proton_country: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_cli_args_from(&s(&["connect", "--h2", "--nat64", "2", "--wg"])).unwrap(),
+            ParsedCommand::Connect(ConnectArgs {
+                h2: true,
+                nat64: true,
+                wg: true,
+                nat64_prefix: Some(ref p),
+                ..
+            }) if p == "2"
+        ));
+        assert!(matches!(
+            parse_cli_args_from(&s(&["connect", "--h2", "--nat64", "--h3"])).unwrap(),
+            ParsedCommand::Connect(ConnectArgs {
+                h2: true,
+                nat64: true,
+                h3: true,
+                nat64_prefix: None,
+                ..
+            })
+        ));
+        assert!(parse_cli_args_from(&s(&["connect", "--nat64-test"])).is_err());
+        assert!(parse_cli_args_from(&s(&["connect"])).is_err());
         assert!(parse_cli_args_from(&s(&["connect", "-4", "-6"])).is_err());
         assert!(parse_cli_args_from(&s(&["connect", "--unknown-flag"])).is_err());
         assert!(parse_cli_args_from(&s(&["connect", "--mtu", "abc"])).is_err());

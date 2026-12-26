@@ -273,22 +273,6 @@ impl RouteGuard {
     ) -> Result<Self, String> {
         Ok(Self {})
     }
-
-    /// Stub custom route configuration for non-Windows targets.
-    #[cfg(not(target_os = "windows"))]
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_custom(
-        _tun_name: &str,
-        _endpoint_ip: IpAddr,
-        _exclude_list: &[String],
-        _enable_v4: bool,
-        _enable_v6: bool,
-        _dns_v4: &[String],
-        _dns_v6: &[String],
-        _fw_delay_secs: Option<u64>,
-    ) -> Result<Self, String> {
-        Ok(Self {})
-    }
 }
 
 impl Drop for RouteGuard {

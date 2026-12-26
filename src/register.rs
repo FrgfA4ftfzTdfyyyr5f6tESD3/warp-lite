@@ -21,13 +21,6 @@ const CF_CLIENT_VERSION: &str = "linux-2026.9.3927.0";
 
 static USE_FALLBACK_HOST: AtomicBool = AtomicBool::new(false);
 
-/// Controls how `register.rs` connects to Cloudflare's control-plane API (`IPv4`, `IPv6`, or pinned IP).
-#[derive(Debug, Clone, Default)]
-pub struct ApiTarget {
-    pub use_v6: bool,
-    pub api_ip: Option<String>,
-}
-
 struct Registration {
     key: String,
     tos: String,
@@ -221,7 +214,6 @@ pub async fn register_masque(
     locale: &str,
     pub_key_der: &[u8],
     jwt: Option<&str>,
-    target: &ApiTarget,
 ) -> Result<AccountData> {
     let reg = Registration {
         key: crate::util::b64_encode(pub_key_der),
@@ -232,7 +224,7 @@ pub async fn register_masque(
         key_type: Some("secp256r1".to_string()),
         tunnel_type: Some("masque".to_string()),
     };
-    post_registration(&reg, jwt, target).await
+    post_registration(&reg, jwt).await
 }
 
 /// Registers an independent WireGuard WARP device account and returns its account data and X25519 keypair.
@@ -240,7 +232,6 @@ pub async fn register_wireguard(
     model: &str,
     locale: &str,
     jwt: Option<&str>,
-    target: &ApiTarget,
 ) -> Result<(AccountData, String, String)> {
     let (priv_b64, pub_b64) = generate_wg_keypair();
     let reg = Registration {
@@ -252,15 +243,11 @@ pub async fn register_wireguard(
         key_type: None,
         tunnel_type: None,
     };
-    let account = post_registration(&reg, jwt, target).await?;
+    let account = post_registration(&reg, jwt).await?;
     Ok((account, priv_b64, pub_b64))
 }
 
-async fn post_registration(
-    reg: &Registration,
-    jwt: Option<&str>,
-    target: &ApiTarget,
-) -> Result<AccountData> {
+async fn post_registration(reg: &Registration, jwt: Option<&str>) -> Result<AccountData> {
     let body = reg.to_json_string();
     let path = format!("/{API_VERSION}/reg");
     let mut extra = Vec::new();
@@ -268,18 +255,18 @@ async fn post_registration(
         extra.push(("CF-Access-Jwt-Assertion", jwt));
     }
 
-    let (status, resp_body) = send_cf_json_request("POST", &path, Some(&body), &extra, target)
+    let (status, resp_body) = send_cf_json_request("POST", &path, Some(&body), &extra)
         .await
         .context("registration request failed")?;
     parse_account_response(status, &resp_body, "registration")
 }
 
 /// Fetches the latest device configuration, endpoints, and policy via `GET /v0/reg/{id}`.
-pub async fn get_device(id: &str, token: &str, target: &ApiTarget) -> Result<AccountData> {
+pub async fn get_device(id: &str, token: &str) -> Result<AccountData> {
     let path = format!("/{API_VERSION}/reg/{id}");
     let auth = format!("Bearer {token}");
     let (status, resp_body) =
-        send_cf_json_request("GET", &path, None, &[("Authorization", &auth)], target)
+        send_cf_json_request("GET", &path, None, &[("Authorization", &auth)])
             .await
             .context("config refresh request failed")?;
     parse_account_response(status, &resp_body, "refresh")
@@ -290,7 +277,6 @@ pub async fn rotate_masque_key(
     id: &str,
     token: &str,
     pub_key_der: &[u8],
-    target: &ApiTarget,
 ) -> Result<AccountData> {
     let update = DeviceUpdate {
         key: crate::util::b64_encode(pub_key_der),
@@ -298,7 +284,7 @@ pub async fn rotate_masque_key(
         tunnel_type: Some("masque".to_string()),
         name: None,
     };
-    patch_device(id, token, &update, target).await
+    patch_device(id, token, &update).await
 }
 
 /// Rotates a WireGuard X25519 public key on an existing registration via `PATCH /v0/reg/{id}`.
@@ -306,7 +292,6 @@ pub async fn rotate_wireguard_key(
     id: &str,
     token: &str,
     pub_key_b64: &str,
-    target: &ApiTarget,
 ) -> Result<AccountData> {
     let update = DeviceUpdate {
         key: pub_key_b64.to_string(),
@@ -314,36 +299,26 @@ pub async fn rotate_wireguard_key(
         tunnel_type: None,
         name: None,
     };
-    patch_device(id, token, &update, target).await
+    patch_device(id, token, &update).await
 }
 
-async fn patch_device(
-    id: &str,
-    token: &str,
-    update: &DeviceUpdate,
-    target: &ApiTarget,
-) -> Result<AccountData> {
+async fn patch_device(id: &str, token: &str, update: &DeviceUpdate) -> Result<AccountData> {
     let body = update.to_json_string();
     let path = format!("/{API_VERSION}/reg/{id}");
     let auth = format!("Bearer {token}");
-    let (status, resp_body) = send_cf_json_request(
-        "PATCH",
-        &path,
-        Some(&body),
-        &[("Authorization", &auth)],
-        target,
-    )
-    .await
-    .context("key rotation request failed")?;
+    let (status, resp_body) =
+        send_cf_json_request("PATCH", &path, Some(&body), &[("Authorization", &auth)])
+            .await
+            .context("key rotation request failed")?;
     parse_account_response(status, &resp_body, "key rotation")
 }
 
 /// Deletes an existing WARP device registration via `DELETE /v0/reg/{id}`.
-pub async fn delete_device(id: &str, token: &str, target: &ApiTarget) -> Result<()> {
+pub async fn delete_device(id: &str, token: &str) -> Result<()> {
     let path = format!("/{API_VERSION}/reg/{id}");
     let auth = format!("Bearer {token}");
     let (status, resp_body) =
-        send_cf_json_request("DELETE", &path, None, &[("Authorization", &auth)], target)
+        send_cf_json_request("DELETE", &path, None, &[("Authorization", &auth)])
             .await
             .context("delete device request failed")?;
     if !(200..300).contains(&status) {
@@ -379,14 +354,7 @@ pub fn generate_ec_keypair() -> Result<(Vec<u8>, Vec<u8>)> {
 }
 
 /// Resolves candidate socket addresses for the given API host, appending known fallback IPs when appropriate.
-async fn resolve_api_candidates(host: &str, target: &ApiTarget) -> Result<Vec<SocketAddr>> {
-    if let Some(ref ip_str) = target.api_ip {
-        let ip: IpAddr = ip_str
-            .parse()
-            .with_context(|| format!("invalid --api-ip '{ip_str}'"))?;
-        return Ok(vec![SocketAddr::new(ip, API_PORT)]);
-    }
-
+async fn resolve_api_candidates(host: &str) -> Result<Vec<SocketAddr>> {
     let mut addrs: Vec<SocketAddr> = match tokio::net::lookup_host((host, API_PORT)).await {
         Ok(iter) => iter.collect(),
         Err(err) if host == API_FALLBACK_HOST => {
@@ -397,12 +365,7 @@ async fn resolve_api_candidates(host: &str, target: &ApiTarget) -> Result<Vec<So
     };
 
     if host == API_FALLBACK_HOST {
-        let static_ips = if target.use_v6 {
-            API_FALLBACK_IPS_V6
-        } else {
-            API_FALLBACK_IPS_V4
-        };
-        for ip_s in static_ips {
+        for ip_s in API_FALLBACK_IPS_V4.iter().chain(API_FALLBACK_IPS_V6.iter()) {
             if let Ok(ip) = ip_s.parse::<IpAddr>() {
                 let sa = SocketAddr::new(ip, API_PORT);
                 if !addrs.contains(&sa) {
@@ -412,12 +375,7 @@ async fn resolve_api_candidates(host: &str, target: &ApiTarget) -> Result<Vec<So
         }
     }
 
-    if target.use_v6 {
-        addrs.retain(SocketAddr::is_ipv6);
-        if addrs.is_empty() {
-            bail!("no IPv6 AAAA record resolved for {host}");
-        }
-    } else if addrs.is_empty() {
+    if addrs.is_empty() {
         bail!("no DNS records resolved for {host}");
     }
     Ok(addrs)
@@ -426,12 +384,11 @@ async fn resolve_api_candidates(host: &str, target: &ApiTarget) -> Result<Vec<So
 /// Attempts a fast TLS connection to `host` over its resolved candidate addresses.
 async fn connect_api_tls(
     host: &str,
-    target: &ApiTarget,
     tcp_timeout: Duration,
     tls_timeout: Duration,
     max_tries: usize,
 ) -> Result<tokio_boring::SslStream<TcpStream>> {
-    let candidates = resolve_api_candidates(host, target).await?;
+    let candidates = resolve_api_candidates(host).await?;
     let mut last_err = None;
     let tries = max_tries.min(candidates.len().max(1));
 
@@ -478,14 +435,12 @@ async fn send_cf_json_request(
     path: &str,
     json_body: Option<&str>,
     extra_headers: &[(&str, &str)],
-    target: &ApiTarget,
 ) -> Result<(u16, String)> {
     let (active_host, mut tls) = if USE_FALLBACK_HOST.load(Ordering::Relaxed) {
         (
             API_FALLBACK_HOST,
             connect_api_tls(
                 API_FALLBACK_HOST,
-                target,
                 Duration::from_secs(3),
                 Duration::from_secs(4),
                 4,
@@ -495,7 +450,6 @@ async fn send_cf_json_request(
     } else {
         match connect_api_tls(
             API_HOST,
-            target,
             Duration::from_millis(2500),
             Duration::from_secs(3),
             2,
@@ -509,7 +463,6 @@ async fn send_cf_json_request(
                 );
                 let stream = connect_api_tls(
                     API_FALLBACK_HOST,
-                    target,
                     Duration::from_secs(3),
                     Duration::from_secs(4),
                     4,
@@ -698,27 +651,9 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn fallback_candidates_respect_ipv4_and_ipv6_pinning() {
-        let v4 = resolve_api_candidates(
-            API_FALLBACK_HOST,
-            &ApiTarget {
-                use_v6: false,
-                api_ip: Some("162.159.137.105".to_string()),
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(v4, vec!["162.159.137.105:443".parse().unwrap()]);
-
-        let v6 = resolve_api_candidates(
-            API_FALLBACK_HOST,
-            &ApiTarget {
-                use_v6: true,
-                api_ip: Some("2606:4700:7::a29f:8969".to_string()),
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(v6, vec!["[2606:4700:7::a29f:8969]:443".parse().unwrap()]);
+    async fn fallback_candidates_include_documented_v4_and_v6_ips() {
+        let addrs = resolve_api_candidates(API_FALLBACK_HOST).await.unwrap();
+        assert!(addrs.iter().any(SocketAddr::is_ipv4));
+        assert!(addrs.iter().any(SocketAddr::is_ipv6));
     }
 }

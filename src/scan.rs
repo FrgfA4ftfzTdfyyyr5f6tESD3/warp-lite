@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::error::Result;
+use crate::json::JsonValue;
 use crate::{anyhow, bail, masque_h2, tls, util, wireguard};
 use boring::ssl::{SslConnector, SslMethod};
 use boringtun::noise::Tunn;
@@ -15,6 +16,8 @@ const WARP_WG_PEER_PUB: &str = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
 const DEFAULT_SNI: &str = "speed.cloudflare.com";
 const CONNECT_AUTHORITY: &str = "https://cloudflareaccess.com/";
 const MAX_SCAN_CONCURRENCY: usize = 24;
+const DEFAULT_SCAN_LIMIT: usize = 40;
+pub const SCAN_ENDPOINTS_PATH: &str = "endpoints.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanProto {
@@ -23,19 +26,10 @@ pub enum ScanProto {
     All,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScanFamily {
-    Both,
-    V4,
-    V6,
-}
-
 #[derive(Debug, Clone)]
 pub struct ScanArgs {
     pub proto: ScanProto,
-    pub family: ScanFamily,
-    pub limit: usize,
-    pub save: bool,
+    pub limit: Option<usize>,
     pub timeout_ms: u64,
 }
 
@@ -43,15 +37,96 @@ impl Default for ScanArgs {
     fn default() -> Self {
         Self {
             proto: ScanProto::H2,
-            family: ScanFamily::Both,
-            limit: 40,
-            save: false,
+            limit: None,
             timeout_ms: 2500,
         }
     }
 }
 
-/// Scans Cloudflare Anycast endpoints for H2/TLS and/or WireGuard 0xC0 and optionally saves the fastest to `config.json`.
+#[derive(Debug, Clone, Default)]
+pub struct ScanEndpointsStore {
+    pub limit: usize,
+    pub h2: Vec<String>,
+    pub wireguard: Vec<String>,
+}
+
+impl ScanEndpointsStore {
+    pub fn load(path: &Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self {
+                limit: DEFAULT_SCAN_LIMIT,
+                ..Default::default()
+            };
+        };
+        let Ok(v) = JsonValue::parse(&raw) else {
+            return Self {
+                limit: DEFAULT_SCAN_LIMIT,
+                ..Default::default()
+            };
+        };
+        let limit = v
+            .get("limit")
+            .and_then(JsonValue::as_i64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_SCAN_LIMIT);
+        let read_list = |key: &str| -> Vec<String> {
+            v.get(key)
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Self {
+            limit,
+            h2: read_list("h2"),
+            wireguard: read_list("wireguard"),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let obj = JsonValue::Object(vec![
+            ("limit".into(), JsonValue::Number(self.limit as f64)),
+            (
+                "h2".into(),
+                JsonValue::Array(self.h2.iter().cloned().map(JsonValue::String).collect()),
+            ),
+            (
+                "wireguard".into(),
+                JsonValue::Array(
+                    self.wireguard
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::String)
+                        .collect(),
+                ),
+            ),
+        ]);
+        std::fs::write(path, obj.to_string_pretty())
+            .map_err(|e| anyhow!("failed to write '{}': {e}", path.display()))
+    }
+
+    /// Returns parsed scanned endpoints from `endpoints.json` matching the protocol and IP family.
+    pub fn scanned_candidates(is_wg: bool, force_v4: bool, force_v6: bool) -> Vec<SocketAddr> {
+        let path = Path::new(SCAN_ENDPOINTS_PATH);
+        if !path.exists() {
+            return Vec::new();
+        }
+        let store = Self::load(path);
+        let list = if is_wg { &store.wireguard } else { &store.h2 };
+        list.iter()
+            .filter_map(|s| s.parse::<SocketAddr>().ok())
+            .filter(|addr| (!force_v4 || addr.is_ipv4()) && (!force_v6 || addr.is_ipv6()))
+            .collect()
+    }
+}
+
+/// Scans Cloudflare Anycast endpoints (both IPv4 & IPv6) for H2/TLS and/or WireGuard 0xC0
+/// and saves all passing endpoints into `endpoints.json`.
 pub async fn run_scan(config_path: &str, args: ScanArgs) -> Result<()> {
     let timeout = Duration::from_millis(args.timeout_ms.max(400));
     let existing_cfg = if Path::new(config_path).exists() {
@@ -68,11 +143,10 @@ pub async fn run_scan(config_path: &str, args: ScanArgs) -> Result<()> {
         .and_then(|c| c.sni.clone())
         .unwrap_or_else(|| DEFAULT_SNI.to_string());
 
-    let mut best_h2: Option<SocketAddr> = None;
-    let mut best_wg: Option<SocketAddr> = None;
-
-    let scan_v4 = matches!(args.family, ScanFamily::Both | ScanFamily::V4);
-    let scan_v6 = matches!(args.family, ScanFamily::Both | ScanFamily::V6);
+    let store_path = Path::new(SCAN_ENDPOINTS_PATH);
+    let mut store = ScanEndpointsStore::load(store_path);
+    let effective_limit = args.limit.unwrap_or(store.limit).max(10);
+    store.limit = effective_limit;
 
     if matches!(args.proto, ScanProto::H2 | ScanProto::All) {
         let mut targets = Vec::new();
@@ -82,39 +156,29 @@ pub async fn run_scan(config_path: &str, args: ScanArgs) -> Result<()> {
             .unwrap_or_else(|| vec![443, 8443, 8095, 4443, 4500, 1701, 500]);
 
         if let Some(ref cfg) = existing_cfg {
-            for (enabled, ip_str) in [(scan_v6, &cfg.endpoint_v6), (scan_v4, &cfg.endpoint_v4)] {
-                if enabled {
-                    if let Ok(ip) = ip_str.parse::<IpAddr>() {
-                        for &p in &masque_ports {
-                            let cand = SocketAddr::new(ip, p);
-                            if !targets.contains(&cand) {
-                                targets.push(cand);
-                            }
+            for ip_str in [&cfg.endpoint_v6, &cfg.endpoint_v4] {
+                if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                    for &p in &masque_ports {
+                        let cand = SocketAddr::new(ip, p);
+                        if !targets.contains(&cand) {
+                            targets.push(cand);
                         }
                     }
                 }
             }
         }
-        let per_family_limit = if scan_v4 && scan_v6 {
-            (args.limit / 2).max(7)
-        } else {
-            args.limit.max(7)
-        };
-        if scan_v6 {
-            for addr in build_masque_scan_targets(true, per_family_limit, &masque_ports) {
-                if !targets.contains(&addr) {
-                    targets.push(addr);
-                }
+        let per_family_limit = (effective_limit / 2).max(5);
+        for addr in build_masque_scan_targets(true, per_family_limit, &masque_ports) {
+            if !targets.contains(&addr) {
+                targets.push(addr);
             }
         }
-        if scan_v4 {
-            for addr in build_masque_scan_targets(false, per_family_limit, &masque_ports) {
-                if !targets.contains(&addr) {
-                    targets.push(addr);
-                }
+        for addr in build_masque_scan_targets(false, per_family_limit, &masque_ports) {
+            if !targets.contains(&addr) {
+                targets.push(addr);
             }
         }
-        targets.truncate(args.limit.max(7));
+        targets.truncate(effective_limit);
 
         let mode_label = if tls_material.is_some() {
             "deep mTLS+H2 CONNECT-IP"
@@ -122,17 +186,19 @@ pub async fn run_scan(config_path: &str, args: ScanArgs) -> Result<()> {
             "TLS+ALPN h2 (no config.json)"
         };
         println!(
-            "[SCAN] Probing {} H2 endpoints ({mode_label}, sni={scan_sni}, family={:?}, timeout={}ms) ...",
+            "[SCAN] Probing {} H2 endpoints (IPv4+IPv6, {mode_label}, sni={scan_sni}, timeout={}ms) ...",
             targets.len(),
-            args.family,
             timeout.as_millis()
         );
         let results = scan_h2_targets(targets, timeout, &scan_sni, tls_material.clone()).await;
         if results.is_empty() {
             println!("[SCAN-H2] No working H2/TLS endpoints found.");
         } else {
-            best_h2 = Some(results[0].0);
-            println!("[SCAN-H2] Top working H2/TLS endpoints (sorted by RTT):");
+            store.h2 = results.iter().map(|(a, _, _)| a.to_string()).collect();
+            println!(
+                "[SCAN-H2] {} working H2/TLS endpoints (sorted by RTT):",
+                results.len()
+            );
             for (addr, alpn, rtt) in results.iter().take(15) {
                 println!(
                     "  OK | {:<32} | alpn={:<4} | rtt={:.1}ms",
@@ -164,14 +230,12 @@ pub async fn run_scan(config_path: &str, args: ScanArgs) -> Result<()> {
             .unwrap_or_else(|| vec![2408, 500, 1701, 4500, 3581]);
         if let Some(ref cfg) = existing_cfg {
             if let Some(ref wg) = cfg.wireguard {
-                for (enabled, ip_str) in [(scan_v6, &wg.endpoint_v6), (scan_v4, &wg.endpoint_v4)] {
-                    if enabled {
-                        if let Ok(ip) = ip_str.parse::<IpAddr>() {
-                            for &p in &wg_ports {
-                                let cand = SocketAddr::new(ip, p);
-                                if !targets.contains(&cand) {
-                                    targets.push(cand);
-                                }
+                for ip_str in [&wg.endpoint_v6, &wg.endpoint_v4] {
+                    if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                        for &p in &wg_ports {
+                            let cand = SocketAddr::new(ip, p);
+                            if !targets.contains(&cand) {
+                                targets.push(cand);
                             }
                         }
                     }
@@ -181,50 +245,41 @@ pub async fn run_scan(config_path: &str, args: ScanArgs) -> Result<()> {
         // Also include engage.cloudflareclient.com DNS resolution as fallback candidate.
         if let Ok(resolved) = tokio::net::lookup_host(("engage.cloudflareclient.com", 2408)).await {
             for addr in resolved {
-                if (addr.is_ipv6() && scan_v6) || (addr.is_ipv4() && scan_v4) {
-                    for &p in &wg_ports {
-                        let cand = SocketAddr::new(addr.ip(), p);
-                        if !targets.contains(&cand) {
-                            targets.push(cand);
-                        }
+                for &p in &wg_ports {
+                    let cand = SocketAddr::new(addr.ip(), p);
+                    if !targets.contains(&cand) {
+                        targets.push(cand);
                     }
                 }
             }
         }
-        let wg_limit = if args.limit == 40 { 80 } else { args.limit };
-        let per_family_limit = if scan_v4 && scan_v6 {
-            (wg_limit / 2).max(5)
-        } else {
-            wg_limit.max(5)
-        };
-        if scan_v6 {
-            for addr in build_wg_scan_targets(true, per_family_limit, &wg_ports) {
-                if !targets.contains(&addr) {
-                    targets.push(addr);
-                }
+        let per_family_limit = (effective_limit / 2).max(5);
+        for addr in build_wg_scan_targets(true, per_family_limit, &wg_ports) {
+            if !targets.contains(&addr) {
+                targets.push(addr);
             }
         }
-        if scan_v4 {
-            for addr in build_wg_scan_targets(false, per_family_limit, &wg_ports) {
-                if !targets.contains(&addr) {
-                    targets.push(addr);
-                }
+        for addr in build_wg_scan_targets(false, per_family_limit, &wg_ports) {
+            if !targets.contains(&addr) {
+                targets.push(addr);
             }
         }
-        targets.truncate(wg_limit.max(5));
+        targets.truncate(effective_limit);
 
         println!(
-            "[SCAN] Probing {} WireGuard 0xC0 endpoints (family={:?}, timeout={}ms) ...",
+            "[SCAN] Probing {} WireGuard 0xC0 endpoints (IPv4+IPv6, timeout={}ms) ...",
             targets.len(),
-            args.family,
             timeout.as_millis()
         );
         let results = scan_wg_targets(targets, timeout, wg_creds).await;
         if results.is_empty() {
             println!("[SCAN-WG] No working WireGuard 0xC0 endpoints found.");
         } else {
-            best_wg = Some(results[0].0);
-            println!("[SCAN-WG] Top working WireGuard 0xC0 endpoints (sorted by RTT):");
+            store.wireguard = results.iter().map(|(a, _)| a.to_string()).collect();
+            println!(
+                "[SCAN-WG] {} working WireGuard 0xC0 endpoints (sorted by RTT):",
+                results.len()
+            );
             for (addr, rtt) in results.iter().take(15) {
                 println!(
                     "  OK | {:<32} | rtt={:.1}ms",
@@ -235,24 +290,13 @@ pub async fn run_scan(config_path: &str, args: ScanArgs) -> Result<()> {
         }
     }
 
-    if args.save {
-        if best_h2.is_some() || best_wg.is_some() {
-            let mut cfg = Config::load_from_file(config_path)?;
-            if let Some(best) = best_h2 {
-                cfg.endpoint = Some(best.to_string());
-                println!("[SCAN] Saved fastest H2 endpoint `{best}` into {config_path}.");
-            }
-            if let Some(best) = best_wg {
-                if let Some(ref mut wg) = cfg.wireguard {
-                    wg.endpoint = Some(best.to_string());
-                    println!("[SCAN] Saved fastest WG endpoint `{best}` into {config_path}.");
-                }
-            }
-            cfg.save(config_path)?;
-        } else {
-            println!("[SCAN] --save skipped: no working endpoint found to save.");
-        }
-    }
+    store.save(store_path)?;
+    println!(
+        "[SCAN] Saved results to '{SCAN_ENDPOINTS_PATH}' (limit={}, h2={}, wireguard={}).",
+        store.limit,
+        store.h2.len(),
+        store.wireguard.len()
+    );
 
     Ok(())
 }
@@ -285,8 +329,8 @@ pub(crate) fn build_masque_scan_targets(
         for last in 1u16..=8 {
             ips.push(Ipv6Addr::new(0x2606, 0x4700, 0x0103, 0, 0, 0, 0, last));
         }
-        for _ in 0..16 {
-            let last = u16::from(random_u8_in(9, 250));
+        for _ in 0..limit.max(24) {
+            let last = u16::from(random_u8_in(9, 254));
             let ip = Ipv6Addr::new(0x2606, 0x4700, 0x0103, 0, 0, 0, 0, last);
             if !ips.contains(&ip) {
                 ips.push(ip);
@@ -305,7 +349,7 @@ pub(crate) fn build_masque_scan_targets(
         for host in 1u8..=5 {
             ips.push(Ipv4Addr::new(162, 159, 198, host));
         }
-        for _ in 0..16 {
+        for _ in 0..limit.max(24) {
             let ip = Ipv4Addr::new(162, 159, 198, random_u8_in(6, 254));
             if !ips.contains(&ip) {
                 ips.push(ip);
@@ -332,9 +376,13 @@ pub(crate) fn build_wg_scan_targets(ipv6: bool, limit: usize, ports: &[u16]) -> 
             ips.push(Ipv6Addr::new(0x2606, 0x4700, 0x00d0, 0, 0, 0, 0xa29f, 0xc000 + host));
             ips.push(Ipv6Addr::new(0x2606, 0x4700, 0x00d1, 0, 0, 0, 0xa29f, 0xc300 + host));
         }
-        for _ in 0..12 {
-            let host = u16::from(random_u8_in(9, 250));
-            let ip = Ipv6Addr::new(0x2606, 0x4700, 0x00d0, 0, 0, 0, 0xa29f, 0xc000 + host);
+        for _ in 0..limit.max(24) {
+            let host = u16::from(random_u8_in(9, 254));
+            let ip = if host % 2 == 0 {
+                Ipv6Addr::new(0x2606, 0x4700, 0x00d0, 0, 0, 0, 0xa29f, 0xc000 + host)
+            } else {
+                Ipv6Addr::new(0x2606, 0x4700, 0x00d1, 0, 0, 0, 0xa29f, 0xc300 + host)
+            };
             if !ips.contains(&ip) {
                 ips.push(ip);
             }
@@ -354,8 +402,14 @@ pub(crate) fn build_wg_scan_targets(ipv6: bool, limit: usize, ports: &[u16]) -> 
             ips.push(Ipv4Addr::new(162, 159, 195, host));
             ips.push(Ipv4Addr::new(188, 114, 96, host));
         }
-        for _ in 0..12 {
-            let ip = Ipv4Addr::new(162, 159, 192, random_u8_in(6, 254));
+        for _ in 0..limit.max(24) {
+            let host = random_u8_in(6, 254);
+            let ip = match host % 4 {
+                0 => Ipv4Addr::new(162, 159, 192, host),
+                1 => Ipv4Addr::new(162, 159, 193, host),
+                2 => Ipv4Addr::new(162, 159, 195, host),
+                _ => Ipv4Addr::new(188, 114, 96 + (host % 4), host),
+            };
             if !ips.contains(&ip) {
                 ips.push(ip);
             }

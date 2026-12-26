@@ -39,8 +39,6 @@ pub struct WireGuardProfile {
     pub endpoint: SocketAddr,
     pub ipv4: Option<String>,
     pub ipv6: Option<String>,
-    pub dns_v4: Vec<String>,
-    pub dns_v6: Vec<String>,
     pub mtu: u16,
     pub keepalive_secs: u16,
     pub is_warp: bool,
@@ -72,8 +70,6 @@ impl WireGuardProfile {
             endpoint,
             ipv4: Some(ipv4),
             ipv6: Some(ipv6),
-            dns_v4: vec!["1.1.1.1".to_string(), "1.0.0.1".to_string()],
-            dns_v6: vec!["2606:4700:4700::1111".to_string()],
             mtu,
             keepalive_secs: WG_DEFAULT_KEEPALIVE_SECS,
             is_warp: true,
@@ -95,7 +91,6 @@ impl WireGuardProfile {
         let mut preshared_key = None;
         let mut endpoint = None;
         let mut addresses = Vec::new();
-        let mut dns_entries = Vec::new();
         let mut mtu = None;
         let mut keepalive = None;
 
@@ -116,7 +111,6 @@ impl WireGuardProfile {
                 "presharedkey" => preshared_key = Some(decode_key_32(val, "PresharedKey")?),
                 "endpoint" => endpoint = Some(crate::parse_endpoint(val, 51820)?),
                 "address" => addresses.extend(val.split(',').map(str::trim).map(String::from)),
-                "dns" => dns_entries.extend(val.split(',').map(str::trim).map(String::from)),
                 "mtu" => mtu = val.parse::<u16>().ok(),
                 "persistentkeepalive" => keepalive = val.parse::<u16>().ok(),
                 _ => {}
@@ -124,7 +118,6 @@ impl WireGuardProfile {
         }
 
         let (v4_addrs, v6_addrs) = split_v4_v6(&addresses);
-        let (dns_v4, dns_v6) = split_v4_v6(&dns_entries);
 
         Ok(Self {
             private_key: private_key.context("missing PrivateKey in WireGuard .conf")?,
@@ -133,8 +126,6 @@ impl WireGuardProfile {
             endpoint: endpoint.context("missing Endpoint in WireGuard .conf")?,
             ipv4: v4_addrs.into_iter().next(),
             ipv6: v6_addrs.into_iter().next(),
-            dns_v4,
-            dns_v6,
             mtu: mtu_override.unwrap_or_else(|| mtu.unwrap_or(tun_dev::TUN_MTU)),
             keepalive_secs: keepalive.unwrap_or(WG_DEFAULT_KEEPALIVE_SECS),
             is_warp: false,
@@ -245,17 +236,9 @@ pub async fn run_wireguard_mode(
     });
 
     let fw_delay = profile.is_warp.then_some(0);
-    let _route_guard = route::RouteGuard::apply_custom(
-        tun_dev::TUN_NAME,
-        endpoint_ip,
-        exclude_ips,
-        profile.ipv4.is_some(),
-        profile.ipv6.is_some(),
-        &profile.dns_v4,
-        &profile.dns_v6,
-        fw_delay,
-    )
-    .map_err(|err| anyhow!("failed to configure routes: {err}"))?;
+    let _route_guard =
+        route::RouteGuard::apply_with_fw(tun_dev::TUN_NAME, endpoint_ip, exclude_ips, fw_delay)
+            .map_err(|err| anyhow!("failed to configure routes: {err}"))?;
 
     if let Err(err) = run_wg_io_loop(
         tunn,

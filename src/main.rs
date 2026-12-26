@@ -49,12 +49,8 @@ async fn main() -> Result<()> {
         Some(
             providers::proton::ensure_wg_conf_file(
                 args.proton_country.as_deref(),
-                args.proton_server.as_deref(),
-                false,
                 args.mtu.unwrap_or(1280),
-                args.ipv6,
                 args.h2,
-                None,
             )
             .await?,
         )
@@ -71,19 +67,23 @@ async fn main() -> Result<()> {
             let mut cfg = config::Config::load_from_file(CONFIG_PATH)?;
             let sni = resolve_and_persist_sni(&mut cfg, args.sni.as_deref())?;
             let tls_material = tls::prepare_tls_material(&cfg)?;
-            let raw_endpoint = select_primary_endpoint(
+            let h2_remote_addr = resolve_warp_endpoint(
                 args.endpoint.as_deref(),
                 cfg.endpoint.as_deref(),
                 &cfg.endpoint_v4,
                 &cfg.endpoint_v6,
+                false,
                 args.ipv4,
                 args.ipv6,
-            );
-            let h2_remote_addr = parse_endpoint(raw_endpoint, DEFAULT_ENDPOINT_PORT)?;
+                DEFAULT_ENDPOINT_PORT,
+            )?;
             let pq_enabled = !args.no_pq;
             if args.nat64 {
+                if !args.roam {
+                    bail!("3-tunnel NAT64 migration requires --roam (e.g. `connect --h2 --roam --proton --nat64 --h3`)");
+                }
                 if !args.h3 {
-                    bail!("--nat64 with --wg-conf requires --h3 (Mode 3: H2 -> WG2 -> NAT64 -> WARP H3, then migrate onto H2 -> NAT64)");
+                    bail!("--nat64 with --wg-conf/--proton requires --h3 (Mode 3: H2 -> WG2 -> NAT64 -> WARP H3, then migrate onto H2 -> NAT64)");
                 }
                 return lab::nat64_chain::run_nat64_h3_migrate(
                     h2_remote_addr,
@@ -98,6 +98,9 @@ async fn main() -> Result<()> {
                 .await;
             }
             if args.h3 {
+                if !args.roam {
+                    bail!("3-tunnel migration to WARP H3 requires --roam (e.g. `connect --h2 --roam --proton --h3`)");
+                }
                 return lab::warp_h3_migrate::run_warp_h3_migrate_over_h2_chain(
                     h2_remote_addr,
                     &sni,
@@ -115,6 +118,9 @@ async fn main() -> Result<()> {
                 bail!("--wg-legacy is only supported in single-tunnel mode (`warp-lite connect --wg --wg-legacy`), not in 3-tunnel roaming");
             }
             if args.wg {
+                if !args.roam {
+                    bail!("3-tunnel migration to WARP WG requires --roam (e.g. `connect --h2 --roam --proton --wg`)");
+                }
                 return lab::warp_wg_roam::run_warp_wg_roam_over_h2_chain(
                     h2_remote_addr,
                     &sni,
@@ -154,7 +160,8 @@ async fn main() -> Result<()> {
             )
             .await;
         }
-        let profile = wireguard::WireGuardProfile::from_conf_file(Path::new(conf_path), args.mtu)?;
+        let profile =
+            wireguard::WireGuardProfile::from_conf_file(Path::new(conf_path), args.mtu)?;
         println!("[CONNECT] Connecting via WireGuard (.conf) to {} ...", profile.endpoint);
         return wireguard::run_wireguard_mode(profile, &[], cover_replay).await;
     }
@@ -163,18 +170,22 @@ async fn main() -> Result<()> {
         if !args.h2 || (args.wg == args.h3) {
             bail!("--nat64 requires --h2 together with either --wg or --h3");
         }
+        if args.roam {
+            bail!("2-tunnel `--h2 --nat64 --wg/--h3` is permanent and does not use `--roam`");
+        }
         let mut cfg = config::Config::load_from_file(CONFIG_PATH)?;
         let sni = resolve_and_persist_sni(&mut cfg, args.sni.as_deref())?;
         let tls_material = tls::prepare_tls_material(&cfg)?;
-        let raw_endpoint = select_primary_endpoint(
+        let h2_remote_addr = resolve_warp_endpoint(
             args.endpoint.as_deref(),
             cfg.endpoint.as_deref(),
             &cfg.endpoint_v4,
             &cfg.endpoint_v6,
+            false,
             args.ipv4,
             args.ipv6,
-        );
-        let h2_remote_addr = parse_endpoint(raw_endpoint, DEFAULT_ENDPOINT_PORT)?;
+            DEFAULT_ENDPOINT_PORT,
+        )?;
         let pq_enabled = !args.no_pq;
         return lab::nat64_chain::run_nat64_chain(
             h2_remote_addr,
@@ -195,17 +206,20 @@ async fn main() -> Result<()> {
         let wg_cfg = cfg.wireguard.as_ref().context(
             "config.json has no `wireguard` profile; run `warp-lite register --force` first",
         )?;
-        let wg_ep = select_primary_endpoint(
+        let wg_ep_sock = resolve_warp_endpoint(
             args.endpoint.as_deref(),
             wg_cfg.endpoint.as_deref(),
             &wg_cfg.endpoint_v4,
             &wg_cfg.endpoint_v6,
+            true,
             args.ipv4,
             args.ipv6,
-        );
+            2408,
+        )?;
+        let wg_ep_str = wg_ep_sock.to_string();
         let profile = wireguard::WireGuardProfile::from_warp_config(
             wg_cfg,
-            Some(wg_ep),
+            Some(&wg_ep_str),
             args.ipv6,
             args.wg_legacy,
             mtu,
@@ -218,17 +232,18 @@ async fn main() -> Result<()> {
     let src_ip: Ipv4Addr = parse_config_ip(&cfg.ipv4, "ipv4")?;
     let _: Ipv6Addr = parse_config_ip(&cfg.ipv6, "ipv6")?;
 
-    let raw_endpoint = select_primary_endpoint(
+    let remote_addr = resolve_warp_endpoint(
         args.endpoint.as_deref(),
         cfg.endpoint.as_deref(),
         &cfg.endpoint_v4,
         &cfg.endpoint_v6,
+        false,
         args.ipv4,
         args.ipv6,
-    );
+        DEFAULT_ENDPOINT_PORT,
+    )?;
 
     let pq_enabled = !args.no_pq;
-    let remote_addr = parse_endpoint(raw_endpoint, DEFAULT_ENDPOINT_PORT)?;
     if args.h2 {
         println!("[CONNECT] Connecting via HTTP/2 (MASQUE/BoringSSL) to {remote_addr} ...");
         return run_h2_mode(remote_addr, &sni, &cfg, &tls_material, &args, mtu, pq_enabled).await;
@@ -246,6 +261,28 @@ async fn main() -> Result<()> {
         cover_replay,
     )
     .await
+}
+
+/// Resolves a WARP endpoint, preferring `endpoints.json` when no `-e` override is given.
+#[allow(clippy::too_many_arguments)]
+fn resolve_warp_endpoint(
+    cli_ep: Option<&str>,
+    saved_ep: Option<&str>,
+    v4_ep: &str,
+    v6_ep: &str,
+    is_wg: bool,
+    force_v4: bool,
+    force_v6: bool,
+    default_port: u16,
+) -> Result<SocketAddr> {
+    if cli_ep.is_none() {
+        let scanned = scan::ScanEndpointsStore::scanned_candidates(is_wg, force_v4, force_v6);
+        if let Some(&first) = scanned.first() {
+            return Ok(first);
+        }
+    }
+    let raw = select_primary_endpoint(cli_ep, saved_ep, v4_ep, v6_ep, force_v4, force_v6);
+    parse_endpoint(raw, default_port)
 }
 
 /// Selects the primary endpoint while honoring `-4` / `-6` family constraints over saved `cfg.endpoint`.
@@ -321,6 +358,11 @@ async fn run_h2_mode(
     let connect_uri = format!("https://{MASQUE_AUTHORITY}/");
     let mut candidates = vec![remote_addr];
     if args.endpoint.is_none() {
+        for c in scan::ScanEndpointsStore::scanned_candidates(false, args.ipv4, args.ipv6) {
+            if !candidates.contains(&c) {
+                candidates.push(c);
+            }
+        }
         let mut ports = if cfg.endpoint_ports.is_empty() {
             vec![443, 8443, 8095, 4443, 4500, 1701, 500]
         } else {

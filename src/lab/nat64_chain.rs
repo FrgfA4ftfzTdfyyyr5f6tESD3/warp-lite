@@ -144,11 +144,8 @@ pub async fn run_nat64_chain(
     args: &cli::ConnectArgs,
     pq_enabled: bool,
 ) -> Result<()> {
-    let candidates = if args.nat64_test {
-        resolve_nat64_candidates(None, None)?
-    } else {
-        resolve_nat64_candidates(args.nat64_prefix.as_deref(), cfg.nat64_prefix.as_deref())?
-    };
+    let candidates =
+        resolve_nat64_candidates(args.nat64_prefix.as_deref(), cfg.nat64_prefix.as_deref())?;
     let h2_v6: Ipv6Addr = crate::parse_config_ip(&cfg.ipv6, "ipv6")?;
     let raw_mtu = args
         .mtu
@@ -233,10 +230,7 @@ async fn run_nat64_wg(
     };
 
     let mut last_err = None;
-    let mut test_results: Vec<(usize, String, String, std::result::Result<u128, String>)> =
-        Vec::new();
     for (idx, (name, raw_prefix, prefix)) in candidates.iter().enumerate() {
-        let started = Instant::now();
         let nat64_ip = embed_ipv4_in_nat64(*prefix, target_v4);
         let nat64_ep = SocketAddr::new(IpAddr::V6(nat64_ip), target_port);
         let local_port = crate::util::rand_u16_range(49152, 65535);
@@ -278,16 +272,6 @@ async fn run_nat64_wg(
         .await
         {
             Ok(session_tag) => {
-                let elapsed_ms = started.elapsed().as_millis();
-                if args.nat64_test {
-                    println!(
-                        "[NAT64-TEST][WG] #{}/{} OK: '{name}' ({raw_prefix}) in {elapsed_ms}ms (tag={session_tag:02x?})",
-                        idx + 1,
-                        candidates.len()
-                    );
-                    test_results.push((idx + 1, name.clone(), raw_prefix.clone(), Ok(elapsed_ms)));
-                    continue;
-                }
                 println!(
                     "[NAT64-LAB][WG] Handshake succeeded via '{name}' (tag={session_tag:02x?})! Creating warp0 (MTU={raw_mtu}) ..."
                 );
@@ -323,24 +307,10 @@ async fn run_nat64_wg(
                 return res;
             }
             Err(err) => {
-                if args.nat64_test {
-                    println!(
-                        "[NAT64-TEST][WG] #{}/{} FAIL: '{name}' ({raw_prefix}): {err}",
-                        idx + 1,
-                        candidates.len()
-                    );
-                    test_results.push((idx + 1, name.clone(), raw_prefix.clone(), Err(err.to_string())));
-                } else {
-                    eprintln!("[NAT64-LAB][WG] Provider '{name}' failed: {err}");
-                }
+                eprintln!("[NAT64-LAB][WG] Provider '{name}' failed: {err}");
                 last_err = Some(err);
             }
         }
-    }
-
-    if args.nat64_test {
-        print_nat64_test_summary("WG", &test_results);
-        return Ok(());
     }
 
     Err(last_err.unwrap_or_else(|| anyhow!("all NAT64 providers failed for WARP-0xC0")))
@@ -506,10 +476,7 @@ async fn run_nat64_h3(
     let (target_v4, target_port) = resolve_ipv4_warp_target(raw_target, crate::DEFAULT_ENDPOINT_PORT)?;
 
     let mut last_err = None;
-    let mut test_results: Vec<(usize, String, String, std::result::Result<u128, String>)> =
-        Vec::new();
     for (idx, (name, raw_prefix, prefix)) in candidates.iter().enumerate() {
-        let started = Instant::now();
         let nat64_ip = embed_ipv4_in_nat64(*prefix, target_v4);
         let nat64_ep = SocketAddr::new(IpAddr::V6(nat64_ip), target_port);
         let local_port = crate::util::rand_u16_range(49152, 65535);
@@ -543,7 +510,6 @@ async fn run_nat64_h3(
         let mut connect_stream_id = None;
         let mut connect_flow_id = None;
         let mut established = false;
-        let mut colo_tag: Option<String> = None;
 
         while Instant::now() < deadline {
             if conn.is_closed() {
@@ -590,10 +556,6 @@ async fn run_nat64_h3(
                                     if Some(sid) == connect_stream_id
                                         && list.iter().any(|h| h.name() == b":status" && h.value().starts_with(b"2"))
                                     {
-                                        colo_tag = list
-                                            .iter()
-                                            .find(|h| h.name() == b"cf-warp-colo")
-                                            .map(|h| String::from_utf8_lossy(h.value()).into_owned());
                                         established = true;
                                         break;
                                     }
@@ -617,36 +579,8 @@ async fn run_nat64_h3(
 
         if !established {
             let err = anyhow!("NAT64 H3 handshake/CONNECT-IP timed out via '{name}'");
-            if args.nat64_test {
-                println!(
-                    "[NAT64-TEST][H3] #{}/{} FAIL: '{name}' ({raw_prefix}): {err}",
-                    idx + 1,
-                    candidates.len()
-                );
-                test_results.push((idx + 1, name.clone(), raw_prefix.clone(), Err(err.to_string())));
-            } else {
-                eprintln!("[NAT64-LAB][H3] {err}");
-            }
+            eprintln!("[NAT64-LAB][H3] {err}");
             last_err = Some(err);
-            continue;
-        }
-
-        if args.nat64_test {
-            let elapsed_ms = started.elapsed().as_millis();
-            let colo = colo_tag.as_deref().unwrap_or("?");
-            println!(
-                "[NAT64-TEST][H3] #{}/{} OK: '{name}' ({raw_prefix}) in {elapsed_ms}ms (colo={colo})",
-                idx + 1,
-                candidates.len()
-            );
-            test_results.push((
-                idx + 1,
-                format!("{name} [colo={colo}]"),
-                raw_prefix.clone(),
-                Ok(elapsed_ms),
-            ));
-            let _ = conn.close(true, 0x00, b"nat64-test");
-            let _ = flush_h3_to_h2(&mut conn, &transport.udp_write, local_addr, nat64_ep, &mut out_buf).await;
             continue;
         }
 
@@ -758,11 +692,6 @@ async fn run_nat64_h3(
         }
         drop(_route_guard);
         drop(tun);
-        return Ok(());
-    }
-
-    if args.nat64_test {
-        print_nat64_test_summary("H3", &test_results);
         return Ok(());
     }
 
@@ -1413,22 +1342,6 @@ pub async fn run_nat64_h3_migrate(
     drop(_route_guard);
     drop(tun);
     Ok(())
-}
-
-fn print_nat64_test_summary(
-    mode: &str,
-    results: &[(usize, String, String, std::result::Result<u128, String>)],
-) {
-    println!("\n[NAT64-TEST][{mode}] Summary:");
-    for (idx, name, prefix, res) in results {
-        match res {
-            Ok(ms) => println!("  [{idx}] OK   ({ms}ms) | {name} | {prefix}"),
-            Err(err) => println!("  [{idx}] FAIL | {name} | {prefix} -> {err}"),
-        }
-    }
-    println!(
-        "Use `--nat64-prefix <INDEX_OR_PREFIX>` (e.g. `--nat64-prefix 1`) to select a provider."
-    );
 }
 
 async fn flush_h3_to_h2(

@@ -24,19 +24,8 @@ const PROTON_USER_AGENT: &str = "ProtonVPN/7.0.0 (Linux; ubuntu/26.04)";
 const PROTON_WG_PORT: u16 = 51820;
 const PROTON_WG_CLIENT_V4: &str = "10.2.0.2/32";
 const PROTON_WG_CLIENT_V6: &str = "2a07:b944::2:2/128";
-const PROTON_WG_DNS_V4: &str = "10.2.0.1";
-const PROTON_WG_DNS_V6: &str = "2a07:b944::2:1";
 const PROTON_FEATURE_IPV6: i64 = 16;
 const PERSISTENT_CERT_DURATION: &str = "525600 min"; // 365 days
-
-/// Controls IP family and pinned API IP for `vpn-api.proton.me`.
-#[derive(Debug, Clone, Copy, Default)]
-pub enum ApiFamily {
-    #[default]
-    Auto,
-    V4Only,
-    V6Only,
-}
 
 #[derive(Debug, Clone)]
 pub struct ProtonServer {
@@ -114,6 +103,7 @@ pub struct ProtonSession {
     pub server_pubkey: String,
     pub server_port: u16,
     pub server_ipv6: bool,
+    pub prefer_ipv6: bool,
     pub servers: Vec<ProtonServer>,
 }
 
@@ -150,18 +140,19 @@ impl ProtonSession {
             cert_public_key_pem: v.get_str("cert_public_key_pem").unwrap_or("").to_string(),
             cert_serial: v.get_str("cert_serial").unwrap_or("").to_string(),
             cert_expires_at: v.get("cert_expires_at").and_then(JsonValue::as_i64).unwrap_or(0),
-            server_name: req("server_name")?,
-            server_country: req("server_country")?,
+            server_name: v.get_str("server_name").unwrap_or("").to_string(),
+            server_country: v.get_str("server_country").unwrap_or("").to_string(),
             server_domain: v.get_str("server_domain").unwrap_or("").to_string(),
-            server_entry_ip: req("server_entry_ip")?,
+            server_entry_ip: v.get_str("server_entry_ip").unwrap_or("").to_string(),
             server_entry_ipv6: v.get_str("server_entry_ipv6").unwrap_or("").to_string(),
-            server_pubkey: req("server_pubkey")?,
+            server_pubkey: v.get_str("server_pubkey").unwrap_or("").to_string(),
             server_port: v
                 .get("server_port")
                 .and_then(JsonValue::as_i64)
                 .and_then(|p| u16::try_from(p).ok())
                 .unwrap_or(PROTON_WG_PORT),
             server_ipv6: matches!(v.get("server_ipv6"), Some(JsonValue::Bool(true))),
+            prefer_ipv6: matches!(v.get("prefer_ipv6"), Some(JsonValue::Bool(true))),
             servers,
         })
     }
@@ -189,6 +180,7 @@ impl ProtonSession {
             ("server_pubkey".into(), JsonValue::String(self.server_pubkey.clone())),
             ("server_port".into(), JsonValue::Number(f64::from(self.server_port))),
             ("server_ipv6".into(), JsonValue::Bool(self.server_ipv6)),
+            ("prefer_ipv6".into(), JsonValue::Bool(self.prefer_ipv6)),
             ("servers".into(), JsonValue::Array(server_entries)),
         ]);
         std::fs::write(path, obj.to_string_pretty())
@@ -231,17 +223,24 @@ pub fn generate_wg_ed25519_x25519() -> Result<(String, String)> {
     Ok((pub_pem, crate::util::b64_encode(&x25519_priv)))
 }
 
-/// Parses a DoH JSON response (Cloudflare `/dns-query` or Google `/resolve`) for the first `AAAA` record.
-fn parse_doh_aaaa_json(json: &JsonValue) -> Option<String> {
+/// Parses a DoH JSON response (Cloudflare `/dns-query` or Google `/resolve`) for `rr_type` (`1` = A, `28` = AAAA).
+fn parse_doh_record_json(json: &JsonValue, rr_type: i64) -> Option<String> {
     if json.get("Status").and_then(JsonValue::as_i64) != Some(0) {
         return None;
     }
     let answers = json.get("Answer")?.as_array()?;
     for ans in answers {
-        if ans.get("type").and_then(JsonValue::as_i64) == Some(28) {
+        if ans.get("type").and_then(JsonValue::as_i64) == Some(rr_type) {
             if let Some(data) = ans.get_str("data") {
-                if let Ok(ip) = data.trim().parse::<std::net::Ipv6Addr>() {
-                    return Some(ip.to_string());
+                let s = data.trim();
+                if rr_type == 1 {
+                    if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
+                        return Some(ip.to_string());
+                    }
+                } else if rr_type == 28 {
+                    if let Ok(ip) = s.parse::<std::net::Ipv6Addr>() {
+                        return Some(ip.to_string());
+                    }
                 }
             }
         }
@@ -249,7 +248,7 @@ fn parse_doh_aaaa_json(json: &JsonValue) -> Option<String> {
     None
 }
 
-async fn doh_query_aaaa(addr: SocketAddr, host: &str, path: &str) -> Option<String> {
+async fn doh_query(addr: SocketAddr, host: &str, path: &str, rr_type: i64) -> Option<String> {
     let tcp = tokio::time::timeout(Duration::from_millis(2000), TcpStream::connect(addr))
         .await
         .ok()?
@@ -293,17 +292,16 @@ async fn doh_query_aaaa(addr: SocketAddr, host: &str, path: &str) -> Option<Stri
     }
     let text = String::from_utf8_lossy(body_slice);
     let json = JsonValue::parse(&text).ok()?;
-    parse_doh_aaaa_json(&json)
+    parse_doh_record_json(&json, rr_type)
 }
 
-/// Resolves an optional `AAAA` (IPv6) record for a `v4+v6` Proton node domain via
-/// Cloudflare DoH (`/dns-query`), Google DoH (`/resolve`), and system DNS fallback.
-async fn resolve_domain_aaaa(domain: &str) -> String {
+async fn resolve_domain_rr(domain: &str, rr_type: i64) -> String {
     if domain.is_empty() {
         return String::new();
     }
-    let cf_path = format!("/dns-query?name={domain}&type=AAAA");
-    let gg_path = format!("/resolve?name={domain}&type=AAAA");
+    let qtype = if rr_type == 1 { "A" } else { "AAAA" };
+    let cf_path = format!("/dns-query?name={domain}&type={qtype}");
+    let gg_path = format!("/resolve?name={domain}&type={qtype}");
     let doh_targets: [(&str, &str, &str); 4] = [
         ("1.1.1.1:443", "cloudflare-dns.com", &cf_path),
         ("[2606:4700:4700::1111]:443", "cloudflare-dns.com", &cf_path),
@@ -312,7 +310,7 @@ async fn resolve_domain_aaaa(domain: &str) -> String {
     ];
     for (addr_str, host, path) in doh_targets {
         if let Ok(addr) = addr_str.parse::<SocketAddr>() {
-            if let Some(ip) = doh_query_aaaa(addr, host, path).await {
+            if let Some(ip) = doh_query(addr, host, path, rr_type).await {
                 return ip;
             }
         }
@@ -326,29 +324,34 @@ async fn resolve_domain_aaaa(domain: &str) -> String {
         return String::new();
     };
     addrs
-        .filter(SocketAddr::is_ipv6)
+        .filter(|a| if rr_type == 1 { a.is_ipv4() } else { a.is_ipv6() })
         .map(|a| a.ip().to_string())
         .next()
         .unwrap_or_default()
 }
 
-async fn resolve_proton_api_addr(family: ApiFamily, api_ip: Option<&str>) -> Result<SocketAddr> {
-    if let Some(ip_s) = api_ip {
-        let ip: IpAddr = ip_s
-            .parse()
-            .with_context(|| format!("invalid --api-ip '{ip_s}'"))?;
-        return Ok(SocketAddr::new(ip, PROTON_API_PORT));
-    }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((PROTON_API_HOST, PROTON_API_PORT))
+/// Resolves an optional `AAAA` (IPv6) record for a `v4+v6` Proton node domain via DoH + system fallback.
+async fn resolve_domain_aaaa(domain: &str) -> String {
+    resolve_domain_rr(domain, 28).await
+}
+
+/// Resolves `A` (IPv4) and optionally `AAAA` (IPv6) for a Proton node domain via DoH + system fallback.
+async fn resolve_domain_ips(domain: &str, need_v6: bool) -> (String, String) {
+    let v4 = resolve_domain_rr(domain, 1).await;
+    let v6 = if need_v6 {
+        resolve_domain_rr(domain, 28).await
+    } else {
+        String::new()
+    };
+    (v4, v6)
+}
+
+async fn resolve_proton_api_addr() -> Result<SocketAddr> {
+    tokio::net::lookup_host((PROTON_API_HOST, PROTON_API_PORT))
         .await
         .context("DNS lookup for vpn-api.proton.me failed")?
-        .collect();
-    let chosen = match family {
-        ApiFamily::Auto => addrs.into_iter().next(),
-        ApiFamily::V4Only => addrs.into_iter().find(SocketAddr::is_ipv4),
-        ApiFamily::V6Only => addrs.into_iter().find(SocketAddr::is_ipv6),
-    };
-    chosen.context("no matching IPv4/IPv6 address resolved for vpn-api.proton.me")
+        .next()
+        .context("no IPv4/IPv6 address resolved for vpn-api.proton.me")
 }
 
 async fn proton_api_request(
@@ -356,10 +359,8 @@ async fn proton_api_request(
     path: &str,
     body_json: Option<&str>,
     auth: Option<(&str, &str)>,
-    family: ApiFamily,
-    api_ip: Option<&str>,
 ) -> Result<(u16, JsonValue)> {
-    let addr = resolve_proton_api_addr(family, api_ip).await?;
+    let addr = resolve_proton_api_addr().await?;
     let connect_res = async {
         let tcp = tokio::time::timeout(Duration::from_secs(7), TcpStream::connect(addr))
             .await
@@ -499,35 +500,8 @@ fn prompt_line(label: &str) -> Result<String> {
     Ok(buf.trim().to_string())
 }
 
-async fn detect_free_only(
-    uid: &str,
-    token: &str,
-    family: ApiFamily,
-    api_ip: Option<&str>,
-) -> bool {
-    let Ok((st, json)) =
-        proton_api_request("GET", "/vpn/v2", None, Some((uid, token)), family, api_ip).await
-    else {
-        return false;
-    };
-    if st >= 400 {
-        return false;
-    }
-    let max_tier = json
-        .get("VPN")
-        .and_then(|v| v.get("MaxTier"))
-        .and_then(JsonValue::as_i64)
-        .unwrap_or(0);
-    max_tier == 0
-}
-
-/// Interactive Proton VPN login (SRP-6a + optional 2FA), 365-day persistent cert, and per-country server cache.
-pub async fn run_proton_login(
-    country: Option<&str>,
-    free_flag: bool,
-    family: ApiFamily,
-    api_ip: Option<&str>,
-) -> Result<()> {
+/// Interactive Proton VPN login (SRP-6a + optional 2FA) and 365-day persistent WireGuard certificate.
+pub async fn run_proton_login() -> Result<()> {
     let username = prompt_line("[PROTON] Username / Email: ")?;
     let password = prompt_line("[PROTON] Password: ")?;
     if username.is_empty() || password.is_empty() {
@@ -537,8 +511,7 @@ pub async fn run_proton_login(
     println!("[PROTON] Requesting SRP parameters (/auth/info) ...");
     let info_req = JsonValue::Object(vec![("Username".into(), JsonValue::String(username.clone()))])
         .to_string_compact();
-    let (st, info) =
-        proton_api_request("POST", "/auth/info", Some(&info_req), None, family, api_ip).await?;
+    let (st, info) = proton_api_request("POST", "/auth/info", Some(&info_req), None).await?;
     check_proton_code(st, &info, "/auth/info")?;
 
     let salt = info.get_str("Salt").context("missing Salt")?;
@@ -557,8 +530,7 @@ pub async fn run_proton_login(
         ("SRPSession".into(), JsonValue::String(srp_session.to_string())),
     ])
     .to_string_compact();
-    let (st, auth) =
-        proton_api_request("POST", "/auth", Some(&auth_req), None, family, api_ip).await?;
+    let (st, auth) = proton_api_request("POST", "/auth", Some(&auth_req), None).await?;
     check_proton_code(st, &auth, "/auth")?;
 
     if let Some(sp) = auth.get_str("ServerProof") {
@@ -586,62 +558,37 @@ pub async fn run_proton_login(
             "/auth/2fa",
             Some(&tfa_req),
             Some((&uid, &access_token)),
-            family,
-            api_ip,
         )
         .await?;
         check_proton_code(st, &tfa_resp, "/auth/2fa")?;
     }
 
-    let free_only = free_flag || detect_free_only(&uid, &access_token, family, api_ip).await;
-    println!("[PROTON] Fetching server list (/vpn/v1/logicals, free_only={free_only}) ...");
-    let mut all_servers = fetch_servers(&uid, &access_token, None, free_only, family, api_ip).await?;
-    let mut best = pick_server(&all_servers, country, None)
-        .context("no matching online Proton VPN servers found")?
-        .clone();
-    if best.ipv6 && best.entry_ipv6.is_empty() {
-        best.entry_ipv6 = resolve_domain_aaaa(&best.domain).await;
-        if let Some(s) = all_servers.iter_mut().find(|s| s.name == best.name) {
-            s.entry_ipv6 = best.entry_ipv6.clone();
-        }
-    }
-
     println!("[PROTON] Requesting 365-day persistent WireGuard certificate (/vpn/v1/certificate) ...");
-    let (wg_priv, pub_pem, serial, expires) =
-        request_wg_certificate(&uid, &access_token, family, api_ip).await?;
+    let (wg_priv, pub_pem, serial, expires) = request_wg_certificate(&uid, &access_token).await?;
 
-    let countries = available_countries_list(&all_servers);
     let session = ProtonSession {
         uid,
         access_token,
         refresh_token,
-        free_only,
+        free_only: true,
         wg_private_key: wg_priv,
         cert_public_key_pem: pub_pem,
         cert_serial: serial,
         cert_expires_at: expires,
-        server_name: best.name.clone(),
-        server_country: best.exit_country.clone(),
-        server_domain: best.domain.clone(),
-        server_entry_ip: best.entry_ip.clone(),
-        server_entry_ipv6: best.entry_ipv6.clone(),
-        server_pubkey: best.x25519_pubkey.clone(),
+        server_name: String::new(),
+        server_country: String::new(),
+        server_domain: String::new(),
+        server_entry_ip: String::new(),
+        server_entry_ipv6: String::new(),
+        server_pubkey: String::new(),
         server_port: PROTON_WG_PORT,
-        server_ipv6: best.ipv6,
-        servers: all_servers,
+        server_ipv6: false,
+        prefer_ipv6: false,
+        servers: Vec::new(),
     };
     session.save(Path::new(PROTON_CONFIG_PATH))?;
-    println!(
-        "[PROTON] Saved '{}' ({} servers across {} countries cached; active={} [{}], entry_ip={}, domain={}, load={}%)",
-        PROTON_CONFIG_PATH,
-        session.servers.len(),
-        countries.len(),
-        session.server_name,
-        session.server_country,
-        session.server_entry_ip,
-        session.server_domain,
-        best.load
-    );
+    println!("[PROTON] Logged in & saved 365-day certificate to '{PROTON_CONFIG_PATH}'.");
+    println!("[PROTON] Next: run `warp-lite proton sync` to fetch & resolve all servers.");
     Ok(())
 }
 
@@ -662,39 +609,51 @@ fn available_countries_str(servers: &[ProtonServer]) -> String {
     }
 }
 
-fn pick_server<'a>(
-    servers: &'a [ProtonServer],
+fn pick_random_server(
+    servers: &[ProtonServer],
     country: Option<&str>,
-    server_name: Option<&str>,
-) -> Option<&'a ProtonServer> {
-    if let Some(name) = server_name {
-        if let Some(found) = servers.iter().find(|s| s.name.eq_ignore_ascii_case(name.trim())) {
-            return Some(found);
-        }
+    prefer_ipv6: bool,
+) -> Option<ProtonServer> {
+    let matching: Vec<&ProtonServer> = servers
+        .iter()
+        .filter(|s| {
+            country
+                .map(|cc| s.exit_country.eq_ignore_ascii_case(cc.trim()))
+                .unwrap_or(true)
+        })
+        .collect();
+    if matching.is_empty() {
+        return None;
     }
-    if let Some(cc) = country {
-        return servers
+    let pool: Vec<&ProtonServer> = if prefer_ipv6 {
+        let v6_with_ip: Vec<&ProtonServer> = matching
             .iter()
-            .find(|s| s.exit_country.eq_ignore_ascii_case(cc.trim()));
-    }
-    servers.first()
+            .copied()
+            .filter(|s| s.ipv6 && !s.entry_ipv6.is_empty())
+            .collect();
+        if !v6_with_ip.is_empty() {
+            v6_with_ip
+        } else {
+            let v6_any: Vec<&ProtonServer> = matching.iter().copied().filter(|s| s.ipv6).collect();
+            if !v6_any.is_empty() {
+                v6_any
+            } else {
+                matching
+            }
+        }
+    } else {
+        matching
+    };
+    let idx = crate::util::rand_range_usize(0, pool.len() - 1);
+    Some(pool[idx].clone())
 }
 
-pub async fn fetch_servers(
-    uid: &str,
-    token: &str,
-    country: Option<&str>,
-    free_only: bool,
-    family: ApiFamily,
-    api_ip: Option<&str>,
-) -> Result<Vec<ProtonServer>> {
+pub async fn fetch_servers(uid: &str, token: &str) -> Result<Vec<ProtonServer>> {
     let (st, json) = proton_api_request(
         "GET",
         "/vpn/v1/logicals?SecureCoreFilter=all",
         None,
         Some((uid, token)),
-        family,
-        api_ip,
     )
     .await?;
     check_proton_code(st, &json, "/vpn/v1/logicals")?;
@@ -704,7 +663,6 @@ pub async fn fetch_servers(
         .and_then(JsonValue::as_array)
         .context("missing LogicalServers")?;
 
-    let want_cc = country.map(|c| c.trim().to_ascii_uppercase());
     let mut out = Vec::new();
     for item in arr {
         let status = item.get("Status").and_then(JsonValue::as_i64).unwrap_or(0);
@@ -712,15 +670,10 @@ pub async fn fetch_servers(
             continue;
         }
         let tier = item.get("Tier").and_then(JsonValue::as_i64).unwrap_or(0);
-        if free_only && tier != 0 {
+        if tier != 0 {
             continue;
         }
         let exit_country = item.get_str("ExitCountry").unwrap_or("").to_string();
-        if let Some(ref cc) = want_cc {
-            if !exit_country.eq_ignore_ascii_case(cc) {
-                continue;
-            }
-        }
         let Some(servers) = item.get("Servers").and_then(JsonValue::as_array) else {
             continue;
         };
@@ -763,12 +716,7 @@ pub async fn fetch_servers(
     Ok(out)
 }
 
-async fn request_wg_certificate(
-    uid: &str,
-    token: &str,
-    family: ApiFamily,
-    api_ip: Option<&str>,
-) -> Result<(String, String, String, i64)> {
+async fn request_wg_certificate(uid: &str, token: &str) -> Result<(String, String, String, i64)> {
     let (pub_pem, wg_priv) = generate_wg_ed25519_x25519()?;
     let body = JsonValue::Object(vec![
         ("ClientPublicKey".into(), JsonValue::String(pub_pem.clone())),
@@ -787,15 +735,8 @@ async fn request_wg_certificate(
     ])
     .to_string_compact();
 
-    let (st, json) = proton_api_request(
-        "POST",
-        "/vpn/v1/certificate",
-        Some(&body),
-        Some((uid, token)),
-        family,
-        api_ip,
-    )
-    .await?;
+    let (st, json) =
+        proton_api_request("POST", "/vpn/v1/certificate", Some(&body), Some((uid, token))).await?;
     check_proton_code(st, &json, "/vpn/v1/certificate")?;
     let serial = json.get_str("SerialNumber").unwrap_or("").to_string();
     let exp = json
@@ -805,11 +746,7 @@ async fn request_wg_certificate(
     Ok((wg_priv, pub_pem, serial, exp))
 }
 
-async fn refresh_proton_tokens(
-    session: &mut ProtonSession,
-    family: ApiFamily,
-    api_ip: Option<&str>,
-) -> Result<()> {
+async fn refresh_proton_tokens(session: &mut ProtonSession) -> Result<()> {
     let body = JsonValue::Object(vec![
         ("ResponseType".into(), JsonValue::String("token".into())),
         ("GrantType".into(), JsonValue::String("refresh_token".into())),
@@ -828,8 +765,6 @@ async fn refresh_proton_tokens(
         "/auth/refresh",
         Some(&body),
         Some((&session.uid, &session.access_token)),
-        family,
-        api_ip,
     )
     .await?;
     check_proton_code(st, &json, "/auth/refresh")?;
@@ -842,226 +777,140 @@ async fn refresh_proton_tokens(
     Ok(())
 }
 
-/// Pre-resolves and caches `AAAA` (`entry_ipv6`) via DoH for `v4+v6` servers in `proton.json` (0 Proton API calls).
-pub async fn run_proton_resolve_v6(country: Option<&str>, refresh: bool) -> Result<()> {
+/// Fetches ALL online free servers across all countries, resolves both IPv4 (`A`) and IPv6 (`AAAA`)
+/// via Cloudflare/Google DoH for every server, and saves the complete offline cache to `proton.json`.
+pub async fn run_proton_sync() -> Result<()> {
     let mut session = ProtonSession::load(Path::new(PROTON_CONFIG_PATH))?;
-    if session.servers.is_empty() {
-        bail!("no cached servers in '{PROTON_CONFIG_PATH}'; run `warp-lite proton login` or `warp-lite proton servers --refresh` first");
-    }
-    if let Some(cc) = country {
-        let key = cc.trim().to_ascii_uppercase();
-        if !session.servers.iter().any(|s| s.exit_country.eq_ignore_ascii_case(&key)) {
-            bail!(
-                "country '{}' is not in cached countries. Available countries: {} (or pass --refresh to `proton servers`)",
-                key,
-                available_countries_str(&session.servers)
-            );
+    println!("[PROTON] Fetching all free servers (/vpn/v1/logicals) ...");
+    let all_servers = match fetch_servers(&session.uid, &session.access_token).await {
+        Ok(s) => s,
+        Err(_) => {
+            refresh_proton_tokens(&mut session).await?;
+            fetch_servers(&session.uid, &session.access_token).await?
         }
-    }
+    };
+    session.servers = all_servers;
 
-    let targets: Vec<(usize, String)> = session
+    let targets: Vec<(usize, String, bool)> = session
         .servers
         .iter()
         .enumerate()
-        .filter(|(_, s)| {
-            s.ipv6
-                && country
-                    .map(|cc| s.exit_country.eq_ignore_ascii_case(cc.trim()))
-                    .unwrap_or(true)
-                && (refresh || s.entry_ipv6.is_empty())
-        })
-        .map(|(idx, s)| (idx, s.domain.clone()))
+        .map(|(idx, s)| (idx, s.domain.clone(), s.ipv6))
         .collect();
 
-    if targets.is_empty() {
-        println!("[PROTON] All matching v4+v6 servers already have cached entry_ipv6 in '{PROTON_CONFIG_PATH}' (pass --refresh to re-query).");
-        return Ok(());
-    }
-
-    println!(
-        "[PROTON] Resolving AAAA (Cloudflare/Google DoH) for {} v4+v6 servers{} ...",
-        targets.len(),
-        country
-            .map(|cc| format!(" in {}", cc.trim().to_ascii_uppercase()))
-            .unwrap_or_default()
-    );
-
-    let mut resolved = 0usize;
-    for chunk in targets.chunks(16) {
-        let mut set = tokio::task::JoinSet::new();
-        for (idx, domain) in chunk {
-            let idx = *idx;
-            let domain = domain.clone();
-            set.spawn(async move {
-                let ip = resolve_domain_aaaa(&domain).await;
-                (idx, ip)
-            });
-        }
-        while let Some(res) = set.join_next().await {
-            if let Ok((idx, ip)) = res {
-                if !ip.is_empty() {
-                    session.servers[idx].entry_ipv6 = ip.clone();
-                    if session.servers[idx].name == session.server_name {
-                        session.server_entry_ipv6 = ip;
+    if !targets.is_empty() {
+        println!(
+            "[PROTON] Resolving IPv4 (A) + IPv6 (AAAA) via Cloudflare/Google DoH for {} servers ...",
+            targets.len()
+        );
+        let mut v4_ok = 0usize;
+        let mut v6_ok = 0usize;
+        for chunk in targets.chunks(16) {
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, domain, need_v6) in chunk {
+                let idx = *idx;
+                let domain = domain.clone();
+                let need_v6 = *need_v6;
+                set.spawn(async move {
+                    let (v4, v6) = resolve_domain_ips(&domain, need_v6).await;
+                    (idx, v4, v6)
+                });
+            }
+            while let Some(res) = set.join_next().await {
+                if let Ok((idx, v4, v6)) = res {
+                    if !v4.is_empty() {
+                        session.servers[idx].entry_ip = v4;
+                        v4_ok += 1;
                     }
-                    resolved += 1;
+                    if !v6.is_empty() {
+                        session.servers[idx].entry_ipv6 = v6;
+                        v6_ok += 1;
+                    }
                 }
             }
         }
+        println!(
+            "[PROTON] DoH resolved IPv4 for {}/{} servers and IPv6 for {} v4+v6 servers.",
+            v4_ok,
+            targets.len(),
+            v6_ok
+        );
+    }
+
+    if let Some(updated_active) = session
+        .servers
+        .iter()
+        .find(|s| s.name == session.server_name)
+        .cloned()
+    {
+        session.apply_server(&updated_active);
+    } else if let Some(first) = pick_random_server(&session.servers, None, session.prefer_ipv6) {
+        session.apply_server(&first);
     }
 
     session.save(Path::new(PROTON_CONFIG_PATH))?;
-    println!(
-        "[PROTON] Cached entry_ipv6 for {}/{} v4+v6 servers in '{PROTON_CONFIG_PATH}' (offline-ready).",
-        resolved,
-        targets.len()
-    );
-    Ok(())
-}
 
-/// Lists Proton servers from offline cache (`proton.json`) unless `--refresh` is passed or cache is empty.
-pub async fn run_proton_servers(
-    country: Option<&str>,
-    free_flag: bool,
-    refresh: bool,
-    family: ApiFamily,
-    api_ip: Option<&str>,
-) -> Result<()> {
-    let mut session = ProtonSession::load(Path::new(PROTON_CONFIG_PATH))?;
-    if refresh || session.servers.is_empty() {
-        let free_only = free_flag || session.free_only;
-        let all_servers = match fetch_servers(
-            &session.uid,
-            &session.access_token,
-            None,
-            free_only,
-            family,
-            api_ip,
-        )
-        .await
-        {
-            Ok(s) => s,
-            Err(_) => {
-                refresh_proton_tokens(&mut session, family, api_ip).await?;
-                fetch_servers(&session.uid, &session.access_token, None, free_only, family, api_ip)
-                    .await?
-            }
-        };
-        session.servers = all_servers;
-        session.save(Path::new(PROTON_CONFIG_PATH))?;
-    }
-
-    let mut filtered: Vec<&ProtonServer> = session
-        .servers
-        .iter()
-        .filter(|s| {
-            country
-                .map(|cc| s.exit_country.eq_ignore_ascii_case(cc.trim()))
-                .unwrap_or(true)
-        })
-        .collect();
-
-    if filtered.is_empty() {
-        if let Some(cc) = country {
-            bail!(
-                "country '{}' is not available. Available countries: {}",
-                cc.trim().to_ascii_uppercase(),
-                available_countries_str(&session.servers)
-            );
+    let mut counts: std::collections::BTreeMap<String, (usize, usize)> =
+        std::collections::BTreeMap::new();
+    for s in &session.servers {
+        let e = counts.entry(s.exit_country.to_ascii_uppercase()).or_default();
+        e.0 += 1;
+        if s.ipv6 && !s.entry_ipv6.is_empty() {
+            e.1 += 1;
         }
-        bail!("no matching online Proton VPN servers found");
     }
-
-    // Ensure v4+v6 appear first and v4-only last.
-    filtered.sort_by(|a, b| b.ipv6.cmp(&a.ipv6).then_with(|| a.score.total_cmp(&b.score)));
-
+    let summary: Vec<String> = counts
+        .iter()
+        .map(|(cc, (tot, v6))| format!("{cc}:{tot}({v6} v6)"))
+        .collect();
     println!(
-        "[PROTON] {} matching servers (v4+v6 first, then v4-only; sorted by Score):",
-        filtered.len()
+        "[PROTON] Synced {} servers across {} countries to '{PROTON_CONFIG_PATH}': {}",
+        session.servers.len(),
+        counts.len(),
+        summary.join(", ")
     );
-    for srv in &filtered {
-        let stack = if srv.ipv6 {
-            if srv.entry_ipv6.is_empty() {
-                "v4+v6"
-            } else {
-                "v6-ok"
-            }
-        } else {
-            "v4   "
-        };
-        println!(
-            "  {:<12} | {} | {} | tier={} | load={:3}% | {:<15} | {}",
-            srv.name, srv.exit_country, stack, srv.tier, srv.load, srv.entry_ip, srv.domain
-        );
-    }
     Ok(())
 }
 
-/// Switches active server/country in `proton.json` (100% offline from cache unless `--refresh` is passed).
+/// Randomly picks a server (from all countries or a given country) and/or sets persistent `-4`/`-6` priority (100% offline).
 pub async fn run_proton_select(
     country: Option<&str>,
-    server_name: Option<&str>,
-    free_flag: bool,
-    refresh: bool,
-    family: ApiFamily,
-    api_ip: Option<&str>,
+    prefer_ipv6_opt: Option<bool>,
 ) -> Result<()> {
     let mut session = ProtonSession::load(Path::new(PROTON_CONFIG_PATH))?;
-    if refresh || session.servers.is_empty() {
-        let free_only = free_flag || session.free_only;
-        let all_servers = match fetch_servers(
-            &session.uid,
-            &session.access_token,
-            None,
-            free_only,
-            family,
-            api_ip,
-        )
-        .await
-        {
-            Ok(s) => s,
-            Err(_) => {
-                refresh_proton_tokens(&mut session, family, api_ip).await?;
-                fetch_servers(&session.uid, &session.access_token, None, free_only, family, api_ip)
-                    .await?
-            }
-        };
-        session.servers = all_servers;
+    if let Some(pref) = prefer_ipv6_opt {
+        session.prefer_ipv6 = pref;
+    }
+    if session.servers.is_empty() {
+        if country.is_none() && prefer_ipv6_opt.is_some() {
+            session.save(Path::new(PROTON_CONFIG_PATH))?;
+            println!(
+                "[PROTON] Saved IP preference: prefer_ipv6={} (run `warp-lite proton sync` to cache servers).",
+                session.prefer_ipv6
+            );
+            return Ok(());
+        }
+        bail!("no cached servers in '{PROTON_CONFIG_PATH}'; run `warp-lite proton sync` first");
     }
 
     if let Some(cc) = country {
         let key = cc.trim().to_ascii_uppercase();
         if !session.servers.iter().any(|s| s.exit_country.eq_ignore_ascii_case(&key)) {
             bail!(
-                "country '{}' is not in cached countries. Available countries: {} (or pass --refresh)",
+                "country '{}' is not in cached countries. Available countries: {}",
                 key,
                 available_countries_str(&session.servers)
             );
         }
     }
 
-    let mut chosen = pick_server(&session.servers, country, server_name)
-        .with_context(|| {
-            if let Some(sn) = server_name {
-                format!("Proton server '{sn}' not found in cache (pass --refresh to update)")
-            } else {
-                "no matching Proton VPN server found".to_string()
-            }
-        })?
-        .clone();
-
-    if chosen.ipv6 && chosen.entry_ipv6.is_empty() {
-        chosen.entry_ipv6 = resolve_domain_aaaa(&chosen.domain).await;
-        if !chosen.entry_ipv6.is_empty() {
-            if let Some(s) = session.servers.iter_mut().find(|s| s.name == chosen.name) {
-                s.entry_ipv6 = chosen.entry_ipv6.clone();
-            }
-        }
-    }
+    let chosen = pick_random_server(&session.servers, country, session.prefer_ipv6)
+        .context("no matching Proton VPN server found in cache")?;
+    let chosen_load = chosen.load;
     session.apply_server(&chosen);
     session.save(Path::new(PROTON_CONFIG_PATH))?;
     println!(
-        "[PROTON] Selected {} [{}] (entry_ip={}, entry_ipv6={}, domain={}, load={}%)",
+        "[PROTON] Selected {} [{}] (entry_ip={}, entry_ipv6={}, prefer_ipv6={}, domain={}, load={}%)",
         session.server_name,
         session.server_country,
         session.server_entry_ip,
@@ -1070,20 +919,17 @@ pub async fn run_proton_select(
         } else {
             &session.server_entry_ipv6
         },
+        session.prefer_ipv6,
         session.server_domain,
-        chosen.load
+        chosen_load
     );
     Ok(())
 }
 
-/// Revokes the active Proton WireGuard certificate (via `DELETE /vpn/v1/certificate`) and removes `proton.json`.
-pub async fn run_proton_logout(
-    local_only: bool,
-    family: ApiFamily,
-    api_ip: Option<&str>,
-) -> Result<()> {
+/// Revokes the active Proton WireGuard certificate and deletes `proton.json` and `proton_wg.conf`.
+pub async fn run_proton_logout() -> Result<()> {
     let path = Path::new(PROTON_CONFIG_PATH);
-    if !local_only && path.exists() {
+    if path.exists() {
         if let Ok(mut session) = ProtonSession::load(path) {
             let body = if !session.cert_serial.is_empty() {
                 Some(
@@ -1111,25 +957,18 @@ pub async fn run_proton_logout(
                     "/vpn/v1/certificate",
                     Some(b),
                     Some((&session.uid, &session.access_token)),
-                    family,
-                    api_ip,
                 )
                 .await;
                 let revoked = match res {
                     Ok((st, j)) => check_proton_code(st, &j, "DELETE /vpn/v1/certificate").is_ok(),
                     Err(_) => {
-                        if refresh_proton_tokens(&mut session, family, api_ip)
-                            .await
-                            .is_ok()
-                        {
+                        if refresh_proton_tokens(&mut session).await.is_ok() {
                             matches!(
                                 proton_api_request(
                                     "DELETE",
                                     "/vpn/v1/certificate",
                                     Some(b),
                                     Some((&session.uid, &session.access_token)),
-                                    family,
-                                    api_ip,
                                 )
                                 .await,
                                 Ok((st, j)) if check_proton_code(st, &j, "DELETE /vpn/v1/certificate").is_ok()
@@ -1146,9 +985,6 @@ pub async fn run_proton_logout(
                 }
             }
         }
-    }
-
-    if path.exists() {
         std::fs::remove_file(path)?;
         println!("[PROTON] Removed '{PROTON_CONFIG_PATH}'.");
     }
@@ -1163,14 +999,11 @@ pub async fn run_proton_logout(
 /// Loads a `WireGuardProfile` from `proton.json`, using cached country server when available and enforcing IPv4/IPv6.
 pub async fn load_or_refresh_wg_profile(
     country: Option<&str>,
-    server_name: Option<&str>,
-    free_flag: bool,
     mtu: u16,
-    prefer_ipv6: bool,
     allow_v4_fallback: bool,
-    api_ip: Option<&str>,
 ) -> Result<WireGuardProfile> {
     let mut session = ProtonSession::load(Path::new(PROTON_CONFIG_PATH))?;
+    let prefer_ipv6 = session.prefer_ipv6;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -1178,57 +1011,23 @@ pub async fn load_or_refresh_wg_profile(
     let need_cert = session.cert_expires_at > 0 && now + 300 >= session.cert_expires_at;
     let mut updated = false;
 
-    if server_name.is_some() || country.is_some() {
-        let already_active = server_name
-            .map(|sn| sn.eq_ignore_ascii_case(&session.server_name))
-            .unwrap_or(false)
-            || (server_name.is_none()
-                && country
-                    .map(|cc| cc.eq_ignore_ascii_case(&session.server_country))
-                    .unwrap_or(false));
+    if country.is_some() || session.server_entry_ip.is_empty() {
+        let already_active = !session.server_entry_ip.is_empty()
+            && country
+                .map(|cc| cc.eq_ignore_ascii_case(&session.server_country))
+                .unwrap_or(true);
         if !already_active {
             if session.servers.is_empty() {
-                let free_only = free_flag || session.free_only;
-                let all_servers = match fetch_servers(
-                    &session.uid,
-                    &session.access_token,
-                    None,
-                    free_only,
-                    ApiFamily::Auto,
-                    api_ip,
-                )
-                .await
-                {
-                    Ok(s) => s,
-                    Err(_) => {
-                        refresh_proton_tokens(&mut session, ApiFamily::Auto, api_ip).await?;
-                        fetch_servers(
-                            &session.uid,
-                            &session.access_token,
-                            None,
-                            free_only,
-                            ApiFamily::Auto,
-                            api_ip,
-                        )
-                        .await?
-                    }
-                };
-                session.servers = all_servers;
+                bail!("no cached servers in '{PROTON_CONFIG_PATH}'; run `warp-lite proton sync` first");
             }
-            let chosen = pick_server(&session.servers, country, server_name)
-                .ok_or_else(|| {
-                    if let Some(sn) = server_name {
-                        crate::anyhow!("Proton server '{sn}' not found in cache")
-                    } else {
-                        let key = country.unwrap_or("").trim().to_ascii_uppercase();
-                        crate::anyhow!(
-                            "country '{}' is not available. Available countries: {}",
-                            key,
-                            available_countries_str(&session.servers)
-                        )
-                    }
-                })?
-                .clone();
+            let chosen = pick_random_server(&session.servers, country, prefer_ipv6).ok_or_else(|| {
+                let key = country.unwrap_or("").trim().to_ascii_uppercase();
+                crate::anyhow!(
+                    "country '{}' is not available. Available countries: {}",
+                    key,
+                    available_countries_str(&session.servers)
+                )
+            })?;
             session.apply_server(&chosen);
             updated = true;
         }
@@ -1236,19 +1035,11 @@ pub async fn load_or_refresh_wg_profile(
 
     if need_cert {
         let (priv_k, pub_pem, serial, exp) =
-            match request_wg_certificate(&session.uid, &session.access_token, ApiFamily::Auto, api_ip)
-                .await
-            {
+            match request_wg_certificate(&session.uid, &session.access_token).await {
                 Ok(res) => res,
                 Err(_) => {
-                    refresh_proton_tokens(&mut session, ApiFamily::Auto, api_ip).await?;
-                    request_wg_certificate(
-                        &session.uid,
-                        &session.access_token,
-                        ApiFamily::Auto,
-                        api_ip,
-                    )
-                    .await?
+                    refresh_proton_tokens(&mut session).await?;
+                    request_wg_certificate(&session.uid, &session.access_token).await?
                 }
             };
         session.wg_private_key = priv_k;
@@ -1329,12 +1120,6 @@ pub async fn load_or_refresh_wg_profile(
         } else {
             None
         },
-        dns_v4: vec![PROTON_WG_DNS_V4.to_string()],
-        dns_v6: if session.server_ipv6 {
-            vec![PROTON_WG_DNS_V6.to_string()]
-        } else {
-            Vec::new()
-        },
         mtu,
         keepalive_secs: 25,
         transport: WireGuardTransport::Standard,
@@ -1345,36 +1130,23 @@ pub async fn load_or_refresh_wg_profile(
 /// Refreshes if needed and writes `proton_wg.conf` for chained modes.
 pub async fn ensure_wg_conf_file(
     country: Option<&str>,
-    server_name: Option<&str>,
-    free_only: bool,
     mtu: u16,
-    prefer_ipv6: bool,
     allow_v4_fallback: bool,
-    api_ip: Option<&str>,
 ) -> Result<std::path::PathBuf> {
-    let profile = load_or_refresh_wg_profile(
-        country,
-        server_name,
-        free_only,
-        mtu,
-        prefer_ipv6,
-        allow_v4_fallback,
-        api_ip,
-    )
-    .await?;
+    let profile = load_or_refresh_wg_profile(country, mtu, allow_v4_fallback).await?;
     let conf_path = std::path::PathBuf::from(PROTON_WG_CONF_PATH);
     let priv_b64 = crate::util::b64_encode(&profile.private_key);
     let pub_b64 = crate::util::b64_encode(&profile.peer_public_key);
     let (addr_line, dns_line, allowed_line) = if let Some(ref v6) = profile.ipv6 {
         (
             format!("{PROTON_WG_CLIENT_V4}, {v6}"),
-            format!("{PROTON_WG_DNS_V4}, {PROTON_WG_DNS_V6}"),
+            "1.1.1.1, 1.0.0.1, 2606:4700:4700::1111",
             "0.0.0.0/0, ::/0",
         )
     } else {
         (
             PROTON_WG_CLIENT_V4.to_string(),
-            PROTON_WG_DNS_V4.to_string(),
+            "1.1.1.1, 1.0.0.1",
             "0.0.0.0/0",
         )
     };
@@ -1438,18 +1210,22 @@ mod tests {
             r#"{"Status":0,"Answer":[{"name":"node-nl-05.protonvpn.net","type":1,"TTL":300,"data":"89.39.107.113"},{"name":"node-nl-05.protonvpn.net","type":28,"TTL":300,"data":"2a00:7c80:0:3ad::10"}]}"#,
         )
         .unwrap();
-        assert_eq!(parse_doh_aaaa_json(&cf).as_deref(), Some("2a00:7c80:0:3ad::10"));
+        assert_eq!(parse_doh_record_json(&cf, 1).as_deref(), Some("89.39.107.113"));
+        assert_eq!(
+            parse_doh_record_json(&cf, 28).as_deref(),
+            Some("2a00:7c80:0:3ad::10")
+        );
 
         let gg = JsonValue::parse(
             r#"{"Status":0,"Answer":[{"name":"node-nl-74.protonvpn.net.","type":28,"TTL":300,"data":"2a02:6ea0:c041:2243::10"}]}"#,
         )
         .unwrap();
         assert_eq!(
-            parse_doh_aaaa_json(&gg).as_deref(),
+            parse_doh_record_json(&gg, 28).as_deref(),
             Some("2a02:6ea0:c041:2243::10")
         );
 
         let nx = JsonValue::parse(r#"{"Status":3}"#).unwrap();
-        assert_eq!(parse_doh_aaaa_json(&nx), None);
+        assert_eq!(parse_doh_record_json(&nx, 28), None);
     }
 }
