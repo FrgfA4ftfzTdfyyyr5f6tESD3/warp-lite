@@ -61,6 +61,14 @@ Without `--roam`, chained modes are **permanent** (`H2` stays open). With `--roa
 
 ---
 
+## DPI Resilience & UDP Cover
+
+- **TCP / TLS (`--sni`, `Conditional ALPN`, BoringSSL PQ)**: bypasses SNI-based DPI on HTTP/2 (`--h2`) using real BoringSSL (`X25519MLKEM768`) without requiring external kernel drivers like WinDivert.
+- **UDP Pre-Warming (`--cover-file <PATH>`)**: replays a clean captured `.hex` / `.bin` packet sequence (Protocol 19) with realistic timing on the direct UDP socket before real WireGuard/QUIC traffic (`--wg`, `--wg-legacy`, `--h3`, or `--roam`) to open NAT/stateful paths and mask initial handshake packet sizes.
+- **Handshake Shielding (`--roam`)**: runs the sensitive WireGuard or QUIC handshake inside the encrypted `H2` tunnel first, then migrates/roams to direct OS UDP.
+
+---
+
 ## CLI Usage
 
 ```text
