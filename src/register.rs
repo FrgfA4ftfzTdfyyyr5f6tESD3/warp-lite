@@ -7,12 +7,19 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 const API_HOST: &str = "api.cloudflareclient.com";
+const API_FALLBACK_HOST: &str = "api.devices.cloudflare.com";
+const API_FALLBACK_IPS_V4: &[&str] = &["162.159.137.105", "162.159.138.105"];
+const API_FALLBACK_IPS_V6: &[&str] = &["2606:4700:7::a29f:8969", "2606:4700:7::a29f:8a69"];
 const API_PORT: u16 = 443;
 const API_VERSION: &str = "v0";
 const DEFAULT_USER_AGENT: &str = "okhttp/3.12.1";
 const CF_CLIENT_VERSION: &str = "linux-2026.9.3927.0";
+
+static USE_FALLBACK_HOST: AtomicBool = AtomicBool::new(false);
 
 /// Controls how `register.rs` connects to Cloudflare's control-plane API (`IPv4`, `IPv6`, or pinned IP).
 #[derive(Debug, Clone, Default)]
@@ -371,50 +378,70 @@ pub fn generate_ec_keypair() -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((priv_key_der, pub_key_spki))
 }
 
-/// Sends a raw HTTP/1.1 JSON request over `BoringSSL` (`tokio-boring`) and returns `(status_code, body)`.
-async fn send_cf_json_request(
-    method: &str,
-    path: &str,
-    json_body: Option<&str>,
-    extra_headers: &[(&str, &str)],
-    target: &ApiTarget,
-) -> Result<(u16, String)> {
-    let candidates: Vec<SocketAddr> = if let Some(ref ip_str) = target.api_ip {
+/// Resolves candidate socket addresses for the given API host, appending known fallback IPs when appropriate.
+async fn resolve_api_candidates(host: &str, target: &ApiTarget) -> Result<Vec<SocketAddr>> {
+    if let Some(ref ip_str) = target.api_ip {
         let ip: IpAddr = ip_str
             .parse()
             .with_context(|| format!("invalid --api-ip '{ip_str}'"))?;
-        vec![SocketAddr::new(ip, API_PORT)]
-    } else {
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((API_HOST, API_PORT)).await?.collect();
-        if target.use_v6 {
-            let v6s: Vec<SocketAddr> = addrs.into_iter().filter(|a| a.is_ipv6()).collect();
-            if v6s.is_empty() {
-                bail!("no IPv6 AAAA record resolved for {API_HOST}");
-            }
-            v6s
-        } else {
-            if addrs.is_empty() {
-                bail!("no DNS records resolved for {API_HOST}");
-            }
-            addrs
+        return Ok(vec![SocketAddr::new(ip, API_PORT)]);
+    }
+
+    let mut addrs: Vec<SocketAddr> = match tokio::net::lookup_host((host, API_PORT)).await {
+        Ok(iter) => iter.collect(),
+        Err(err) if host == API_FALLBACK_HOST => {
+            eprintln!("[API] DNS lookup for {host} failed ({err}); using documented IPs");
+            Vec::new()
         }
+        Err(err) => return Err(err.into()),
     };
 
+    if host == API_FALLBACK_HOST {
+        let static_ips = if target.use_v6 {
+            API_FALLBACK_IPS_V6
+        } else {
+            API_FALLBACK_IPS_V4
+        };
+        for ip_s in static_ips {
+            if let Ok(ip) = ip_s.parse::<IpAddr>() {
+                let sa = SocketAddr::new(ip, API_PORT);
+                if !addrs.contains(&sa) {
+                    addrs.push(sa);
+                }
+            }
+        }
+    }
+
+    if target.use_v6 {
+        addrs.retain(SocketAddr::is_ipv6);
+        if addrs.is_empty() {
+            bail!("no IPv6 AAAA record resolved for {host}");
+        }
+    } else if addrs.is_empty() {
+        bail!("no DNS records resolved for {host}");
+    }
+    Ok(addrs)
+}
+
+/// Attempts a fast TLS connection to `host` over its resolved candidate addresses.
+async fn connect_api_tls(
+    host: &str,
+    target: &ApiTarget,
+    tcp_timeout: Duration,
+    tls_timeout: Duration,
+    max_tries: usize,
+) -> Result<tokio_boring::SslStream<TcpStream>> {
+    let candidates = resolve_api_candidates(host, target).await?;
     let mut last_err = None;
-    let mut tls_opt = None;
-    let max_tries = candidates.len().max(2).min(4);
-    for attempt in 0..max_tries {
+    let tries = max_tries.min(candidates.len().max(1));
+
+    for attempt in 0..tries {
         let addr = candidates[attempt % candidates.len()];
-        let tcp = match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            TcpStream::connect(addr),
-        )
-        .await
-        {
+        let tcp = match tokio::time::timeout(tcp_timeout, TcpStream::connect(addr)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 last_err = Some(anyhow!("TCP connect to {addr} failed: {e}"));
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 continue;
             }
             Err(_) => {
@@ -430,34 +457,75 @@ async fn send_cf_json_request(
         let _ = connector.set_default_verify_paths();
         let ssl_cfg = connector.build().configure()?;
 
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(6),
-            tokio_boring::connect(ssl_cfg, API_HOST, tcp),
-        )
-        .await
-        {
-            Ok(Ok(stream)) => {
-                tls_opt = Some(stream);
-                break;
-            }
+        match tokio::time::timeout(tls_timeout, tokio_boring::connect(ssl_cfg, host, tcp)).await {
+            Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(err)) => {
-                last_err = Some(anyhow!("TLS handshake with {API_HOST} ({addr}) failed: {err}"));
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                last_err = Some(anyhow!("TLS handshake with {host} ({addr}) failed: {err}"));
+                tokio::time::sleep(Duration::from_millis(150)).await;
             }
             Err(_) => {
-                last_err = Some(anyhow!("TLS handshake with {API_HOST} ({addr}) timed out"));
+                last_err = Some(anyhow!("TLS handshake with {host} ({addr}) timed out"));
             }
         }
     }
 
-    let mut tls = tls_opt.ok_or_else(|| {
-        last_err.unwrap_or_else(|| anyhow!("failed to connect to {API_HOST}:{API_PORT}"))
-    })?;
+    Err(last_err.unwrap_or_else(|| anyhow!("failed to connect to {host}:{API_PORT}")))
+}
+
+/// Sends a raw HTTP/1.1 JSON request over `BoringSSL` (`tokio-boring`) and returns `(status_code, body)`.
+async fn send_cf_json_request(
+    method: &str,
+    path: &str,
+    json_body: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    target: &ApiTarget,
+) -> Result<(u16, String)> {
+    let (active_host, mut tls) = if USE_FALLBACK_HOST.load(Ordering::Relaxed) {
+        (
+            API_FALLBACK_HOST,
+            connect_api_tls(
+                API_FALLBACK_HOST,
+                target,
+                Duration::from_secs(3),
+                Duration::from_secs(4),
+                4,
+            )
+            .await?,
+        )
+    } else {
+        match connect_api_tls(
+            API_HOST,
+            target,
+            Duration::from_millis(2500),
+            Duration::from_secs(3),
+            2,
+        )
+        .await
+        {
+            Ok(stream) => (API_HOST, stream),
+            Err(primary_err) => {
+                eprintln!(
+                    "[API] Primary {API_HOST} failed ({primary_err}); falling back to {API_FALLBACK_HOST} ..."
+                );
+                let stream = connect_api_tls(
+                    API_FALLBACK_HOST,
+                    target,
+                    Duration::from_secs(3),
+                    Duration::from_secs(4),
+                    4,
+                )
+                .await
+                .with_context(|| format!("fallback {API_FALLBACK_HOST} also failed (primary: {primary_err})"))?;
+                USE_FALLBACK_HOST.store(true, Ordering::Relaxed);
+                (API_FALLBACK_HOST, stream)
+            }
+        }
+    };
 
     let body = json_body.unwrap_or("");
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\n\
-         Host: {API_HOST}\r\n\
+         Host: {active_host}\r\n\
          User-Agent: {DEFAULT_USER_AGENT}\r\n\
          CF-Client-Version: {CF_CLIENT_VERSION}\r\n\
          Content-Type: application/json; charset=UTF-8\r\n\
@@ -622,5 +690,35 @@ fn load_windows_root_certs(connector: &mut boring::ssl::SslConnectorBuilder) {
             ctx = CertEnumCertificatesInStore(store, ctx);
         }
         CertCloseStore(store, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fallback_candidates_respect_ipv4_and_ipv6_pinning() {
+        let v4 = resolve_api_candidates(
+            API_FALLBACK_HOST,
+            &ApiTarget {
+                use_v6: false,
+                api_ip: Some("162.159.137.105".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(v4, vec!["162.159.137.105:443".parse().unwrap()]);
+
+        let v6 = resolve_api_candidates(
+            API_FALLBACK_HOST,
+            &ApiTarget {
+                use_v6: true,
+                api_ip: Some("2606:4700:7::a29f:8969".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(v6, vec!["[2606:4700:7::a29f:8969]:443".parse().unwrap()]);
     }
 }
