@@ -650,7 +650,7 @@ fn cf_time_string() -> String {
 
 /// Loads trusted root CA certificates from the Windows `ROOT` store into BoringSSL.
 #[cfg(windows)]
-fn load_windows_root_certs(connector: &mut boring::ssl::SslConnectorBuilder) {
+pub(crate) fn load_windows_root_certs(connector: &mut boring::ssl::SslConnectorBuilder) {
     use std::ffi::c_void;
 
     #[repr(C)]

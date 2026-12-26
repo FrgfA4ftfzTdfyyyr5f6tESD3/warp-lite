@@ -18,6 +18,7 @@ mod masque_h2;
 mod masque_h3;
 mod net_raw;
 mod packet;
+mod providers;
 mod register;
 mod route;
 mod scan;
@@ -44,7 +45,28 @@ async fn main() -> Result<()> {
         .map(|p| cover::CoverReplay::load(Path::new(p)).map(Arc::new))
         .transpose()?;
 
-    if let Some(conf_path) = args.wg_conf.as_deref() {
+    let proton_conf_path = if args.proton && args.wg_conf.is_none() {
+        Some(
+            providers::proton::ensure_wg_conf_file(
+                args.proton_country.as_deref(),
+                args.proton_server.as_deref(),
+                false,
+                args.mtu.unwrap_or(1280),
+                args.ipv6,
+                args.h2,
+                None,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let effective_wg_conf = args
+        .wg_conf
+        .as_deref()
+        .or_else(|| proton_conf_path.as_deref().and_then(Path::to_str));
+
+    if let Some(conf_path) = effective_wg_conf {
         if args.h2 {
             let mut cfg = config::Config::load_from_file(CONFIG_PATH)?;
             let sni = resolve_and_persist_sni(&mut cfg, args.sni.as_deref())?;

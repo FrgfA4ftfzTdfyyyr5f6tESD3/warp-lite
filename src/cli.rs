@@ -15,6 +15,7 @@ Commands:
   refresh      Fetch latest endpoints, peer keys, and policy via GET /v0/reg/{id}
   rotate-keys  Rotate P-256 and X25519 keys in-place via PATCH /v0/reg/{id}
   scan         Scan Cloudflare Anycast endpoints for H2/TLS and/or WireGuard 0xC0
+  proton       Manage Proton VPN session (login, servers) without external tools
   reset        Delete device registrations on Cloudflare and remove config.json
 
 Options (connect):
@@ -25,6 +26,9 @@ Options (connect):
       --wg                         Use WireGuard (WARP 0xC0)
       --wg-legacy                  Use legacy WireGuard framing (0x01..0x04)
       --wg-conf <PATH>             Use WireGuard with a standard .conf file
+      --proton                     Use saved Proton VPN session (proton.json) as WireGuard hop
+      --proton-country <CC>        Select Proton exit country code (e.g. NL, US, JP)
+      --proton-server <NAME>       Select specific Proton server (e.g. NL-FREE#15)
       --insecure                   Skip endpoint SPKI public key pinning in H2
       --no-pq                      Disable Post-Quantum key exchange
       --roam                       Mode 4: H2 -> WG .conf -> direct OS UDP
@@ -72,6 +76,9 @@ pub struct ConnectArgs {
     pub wg: bool,
     pub wg_legacy: bool,
     pub wg_conf: Option<String>,
+    pub proton: bool,
+    pub proton_country: Option<String>,
+    pub proton_server: Option<String>,
     pub insecure: bool,
     pub no_pq: bool,
     pub roam: bool,
@@ -97,6 +104,9 @@ impl Default for ConnectArgs {
             wg: false,
             wg_legacy: false,
             wg_conf: None,
+            proton: false,
+            proton_country: None,
+            proton_server: None,
             insecure: false,
             no_pq: false,
             roam: false,
@@ -129,6 +139,16 @@ enum ParsedCommand {
         target: register::ApiTarget,
     },
     Scan(scan::ScanArgs),
+    Proton {
+        sub: String,
+        country: Option<String>,
+        server: Option<String>,
+        free_only: bool,
+        refresh: bool,
+        local_only: bool,
+        family: crate::providers::proton::ApiFamily,
+        api_ip: Option<String>,
+    },
     Connect(ConnectArgs),
 }
 
@@ -249,6 +269,73 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
             }
             return Ok(ParsedCommand::Scan(sargs));
         }
+        "proton" => {
+            if raw.len() < 2 {
+                bail!("usage: warp-lite proton <login|servers|select|resolve-v6|logout> [OPTIONS]");
+            }
+            let sub = raw[1].clone();
+            if sub != "login"
+                && sub != "servers"
+                && sub != "select"
+                && sub != "resolve-v6"
+                && sub != "logout"
+            {
+                bail!(
+                    "unknown proton subcommand '{sub}' (expected `login`, `servers`, `select`, `resolve-v6`, or `logout`)"
+                );
+            }
+            let mut country = None;
+            let mut server = None;
+            let mut free_only = false;
+            let mut refresh = false;
+            let mut local_only = false;
+            let mut family = crate::providers::proton::ApiFamily::Auto;
+            let mut api_ip = None;
+            let mut i = 2usize;
+            while i < raw.len() {
+                let token = raw[i].as_str();
+                let (flag, inline_val) = match token.split_once('=') {
+                    Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+                    _ => (token, None),
+                };
+                match flag {
+                    "-h" | "--help" => return Ok(ParsedCommand::Help),
+                    "--country" | "-c" => {
+                        country = Some(next_arg_value(&raw, &mut i, inline_val, flag)?);
+                    }
+                    "--server" | "-s" => {
+                        server = Some(next_arg_value(&raw, &mut i, inline_val, flag)?);
+                    }
+                    "--free" => free_only = true,
+                    "--refresh" => refresh = true,
+                    "--local-only" => local_only = true,
+                    "-4" | "--ipv4" => family = crate::providers::proton::ApiFamily::V4Only,
+                    "-6" | "--ipv6" => family = crate::providers::proton::ApiFamily::V6Only,
+                    "--api-ip" => {
+                        api_ip = Some(next_arg_value(&raw, &mut i, inline_val, flag)?);
+                    }
+                    other
+                        if !other.starts_with('-')
+                            && (sub == "servers" || sub == "select" || sub == "resolve-v6")
+                            && country.is_none() =>
+                    {
+                        country = Some(other.to_string());
+                    }
+                    other => bail!("unexpected argument '{other}' for `proton {sub}`"),
+                }
+                i += 1;
+            }
+            return Ok(ParsedCommand::Proton {
+                sub,
+                country,
+                server,
+                free_only,
+                refresh,
+                local_only,
+                family,
+                api_ip,
+            });
+        }
         "connect" => idx = 1,
         _ => {}
     }
@@ -273,6 +360,15 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
             "--wg-legacy" => out.wg_legacy = true,
             "--wg-conf" => {
                 out.wg_conf = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+            }
+            "--proton" => out.proton = true,
+            "--proton-country" => {
+                out.proton = true;
+                out.proton_country = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+            }
+            "--proton-server" => {
+                out.proton = true;
+                out.proton_server = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
             }
             "--insecure" => out.insecure = true,
             "--no-pq" => out.no_pq = true,
@@ -343,6 +439,66 @@ pub async fn handle_cli(config_path: &str) -> Result<Option<ConnectArgs>> {
         }
         ParsedCommand::Scan(sargs) => {
             scan::run_scan(config_path, sargs).await?;
+            Ok(None)
+        }
+        ParsedCommand::Proton {
+            sub,
+            country,
+            server,
+            free_only,
+            refresh,
+            local_only,
+            family,
+            api_ip,
+        } => {
+            match sub.as_str() {
+                "login" => {
+                    crate::providers::proton::run_proton_login(
+                        country.as_deref(),
+                        free_only,
+                        family,
+                        api_ip.as_deref(),
+                    )
+                    .await?;
+                }
+                "servers" => {
+                    crate::providers::proton::run_proton_servers(
+                        country.as_deref(),
+                        free_only,
+                        refresh,
+                        family,
+                        api_ip.as_deref(),
+                    )
+                    .await?;
+                }
+                "resolve-v6" => {
+                    crate::providers::proton::run_proton_resolve_v6(
+                        country.as_deref(),
+                        refresh,
+                    )
+                    .await?;
+                }
+                "select" => {
+                    crate::providers::proton::run_proton_select(
+                        country.as_deref(),
+                        server.as_deref(),
+                        free_only,
+                        refresh,
+                        family,
+                        api_ip.as_deref(),
+                    )
+                    .await?;
+                }
+                "logout" => {
+                    crate::providers::proton::run_proton_logout(
+                        local_only,
+                        family,
+                        api_ip.as_deref(),
+                    )
+                    .await?;
+                }
+                _ => unreachable!(),
+            }
             Ok(None)
         }
         ParsedCommand::Connect(args) => Ok(Some(args)),
