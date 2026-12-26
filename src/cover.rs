@@ -36,7 +36,7 @@ impl Default for CoverOptions {
     fn default() -> Self {
         Self {
             repeat: 1,
-            quic_probes: QUIC_VN_PROBE_COUNT,
+            quic_probes: 0,
             sample_min: 0,
             sample_max: 0,
         }
