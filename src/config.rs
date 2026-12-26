@@ -11,6 +11,7 @@ use crate::register::AccountData;
 pub struct WireGuardConfig {
     pub private_key: String,
     pub public_key: String,
+    pub endpoint: Option<String>,
     pub endpoint_v4: String,
     pub endpoint_v6: String,
     pub endpoint_ports: Vec<u16>,
@@ -28,9 +29,15 @@ impl WireGuardConfig {
                 .map(str::to_string)
                 .with_context(|| format!("missing or non-string `{k}` in wireguard config"))
         };
+        let opt = |k: &str| match v.get(k) {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::String(s)) => Some(s.clone()),
+            _ => None,
+        };
         Ok(Self {
             private_key: req("private_key")?,
             public_key: req("public_key")?,
+            endpoint: opt("endpoint"),
             endpoint_v4: req("endpoint_v4")?,
             endpoint_v6: req("endpoint_v6")?,
             endpoint_ports: parse_ports_array(v.get("endpoint_ports")),
@@ -46,9 +53,14 @@ impl WireGuardConfig {
         let mut fields = vec![
             ("private_key".into(), JsonValue::String(self.private_key.clone())),
             ("public_key".into(), JsonValue::String(self.public_key.clone())),
+        ];
+        if let Some(ref ep) = self.endpoint {
+            fields.push(("endpoint".into(), JsonValue::String(ep.clone())));
+        }
+        fields.extend([
             ("endpoint_v4".into(), JsonValue::String(self.endpoint_v4.clone())),
             ("endpoint_v6".into(), JsonValue::String(self.endpoint_v6.clone())),
-        ];
+        ]);
         if !self.endpoint_ports.is_empty() {
             fields.push((
                 "endpoint_ports".into(),
@@ -317,6 +329,7 @@ impl WireGuardConfig {
         Ok(Self {
             private_key,
             public_key,
+            endpoint: None,
             endpoint_v4,
             endpoint_v6,
             endpoint_ports,
@@ -408,6 +421,7 @@ mod tests {
             wireguard: Some(WireGuardConfig {
                 private_key: "wgpriv".into(),
                 public_key: "wgpub".into(),
+                endpoint: None,
                 endpoint_v4: "162.159.192.5:2408".into(),
                 endpoint_v6: "[2606:4700:d0::a29f:c005]:2408".into(),
                 endpoint_ports: vec![2408, 500],

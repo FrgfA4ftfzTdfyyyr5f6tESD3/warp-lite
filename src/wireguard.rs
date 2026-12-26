@@ -444,6 +444,20 @@ async fn handle_decapsulate(
     Ok(())
 }
 
+/// Builds a WARP `0xC0` obfuscated handshake initiation packet (`0xC1`, `[4]->[7]`, tag, random mac2, tail).
+pub(crate) fn build_warp_0xc0_handshake_init(pkt: &[u8], session_tag: [u8; 4]) -> Vec<u8> {
+    let tail_len = crate::util::rand_range_usize(WG_INIT_TAIL_MIN, WG_INIT_TAIL_MAX);
+    let total_len = WG_HANDSHAKE_INIT_LEN + tail_len;
+    let mut framed = vec![0u8; total_len];
+    framed[..WG_HANDSHAKE_INIT_LEN].copy_from_slice(&pkt[..WG_HANDSHAKE_INIT_LEN]);
+    add_session_affinity_tag(session_tag, &mut framed[..WG_HANDSHAKE_INIT_LEN]);
+    if framed[132..148] == [0u8; 16] {
+        crate::util::rand_bytes(&mut framed[132..148]);
+    }
+    crate::util::rand_bytes(&mut framed[WG_HANDSHAKE_INIT_LEN..total_len]);
+    framed
+}
+
 /// Applies WARP `0xC0` framing and random initiation tail when `WarpModern` is active, then sends.
 async fn send_wg_packet(
     udp: &UdpSocket,
@@ -454,17 +468,9 @@ async fn send_wg_packet(
     let orig_type = pkt.first().copied().unwrap_or(0);
     if transport == WireGuardTransport::WarpModern && pkt.len() >= 8 {
         if pkt.len() == WG_HANDSHAKE_INIT_LEN && orig_type == 1 {
-            let tail_len = crate::util::rand_range_usize(WG_INIT_TAIL_MIN, WG_INIT_TAIL_MAX);
-            let total_len = WG_HANDSHAKE_INIT_LEN + tail_len;
-            let mut framed = [0u8; WG_HANDSHAKE_INIT_LEN + WG_INIT_TAIL_MAX];
-            framed[..WG_HANDSHAKE_INIT_LEN].copy_from_slice(pkt);
-            add_session_affinity_tag(session_tag, &mut framed[..WG_HANDSHAKE_INIT_LEN]);
-            if framed[132..148] == [0u8; 16] {
-                crate::util::rand_bytes(&mut framed[132..148]);
-            }
-            crate::util::rand_bytes(&mut framed[WG_HANDSHAKE_INIT_LEN..total_len]);
-            println!("[WG] Sent handshake initiation ({total_len}B, tag={session_tag:02x?})");
-            udp.send(&framed[..total_len])
+            let framed = build_warp_0xc0_handshake_init(pkt, session_tag);
+            println!("[WG] Sent handshake initiation ({}B, tag={session_tag:02x?})", framed.len());
+            udp.send(&framed)
                 .await
                 .context("UDP send error")?;
             return Ok(());

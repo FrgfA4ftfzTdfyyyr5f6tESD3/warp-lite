@@ -49,15 +49,14 @@ async fn main() -> Result<()> {
             let mut cfg = config::Config::load_from_file(CONFIG_PATH)?;
             let sni = resolve_and_persist_sni(&mut cfg, args.sni.as_deref())?;
             let tls_material = tls::prepare_tls_material(&cfg)?;
-            let raw_endpoint = args
-                .endpoint
-                .as_deref()
-                .or(cfg.endpoint.as_deref())
-                .unwrap_or(if args.ipv6 {
-                    &cfg.endpoint_v6
-                } else {
-                    &cfg.endpoint_v4
-                });
+            let raw_endpoint = select_primary_endpoint(
+                args.endpoint.as_deref(),
+                cfg.endpoint.as_deref(),
+                &cfg.endpoint_v4,
+                &cfg.endpoint_v6,
+                args.ipv4,
+                args.ipv6,
+            );
             let h2_remote_addr = parse_endpoint(raw_endpoint, DEFAULT_ENDPOINT_PORT)?;
             let pq_enabled = !args.no_pq;
             if args.nat64 {
@@ -145,15 +144,14 @@ async fn main() -> Result<()> {
         let mut cfg = config::Config::load_from_file(CONFIG_PATH)?;
         let sni = resolve_and_persist_sni(&mut cfg, args.sni.as_deref())?;
         let tls_material = tls::prepare_tls_material(&cfg)?;
-        let raw_endpoint = args
-            .endpoint
-            .as_deref()
-            .or(cfg.endpoint.as_deref())
-            .unwrap_or(if args.ipv6 {
-                &cfg.endpoint_v6
-            } else {
-                &cfg.endpoint_v4
-            });
+        let raw_endpoint = select_primary_endpoint(
+            args.endpoint.as_deref(),
+            cfg.endpoint.as_deref(),
+            &cfg.endpoint_v4,
+            &cfg.endpoint_v6,
+            args.ipv4,
+            args.ipv6,
+        );
         let h2_remote_addr = parse_endpoint(raw_endpoint, DEFAULT_ENDPOINT_PORT)?;
         let pq_enabled = !args.no_pq;
         return lab::nat64_chain::run_nat64_chain(
@@ -175,9 +173,17 @@ async fn main() -> Result<()> {
         let wg_cfg = cfg.wireguard.as_ref().context(
             "config.json has no `wireguard` profile; run `warp-lite register --force` first",
         )?;
+        let wg_ep = select_primary_endpoint(
+            args.endpoint.as_deref(),
+            wg_cfg.endpoint.as_deref(),
+            &wg_cfg.endpoint_v4,
+            &wg_cfg.endpoint_v6,
+            args.ipv4,
+            args.ipv6,
+        );
         let profile = wireguard::WireGuardProfile::from_warp_config(
             wg_cfg,
-            args.endpoint.as_deref().or(cfg.endpoint.as_deref()),
+            Some(wg_ep),
             args.ipv6,
             args.wg_legacy,
             mtu,
@@ -190,15 +196,14 @@ async fn main() -> Result<()> {
     let src_ip: Ipv4Addr = parse_config_ip(&cfg.ipv4, "ipv4")?;
     let _: Ipv6Addr = parse_config_ip(&cfg.ipv6, "ipv6")?;
 
-    let raw_endpoint = args
-        .endpoint
-        .as_deref()
-        .or(cfg.endpoint.as_deref())
-        .unwrap_or(if args.ipv6 {
-            &cfg.endpoint_v6
-        } else {
-            &cfg.endpoint_v4
-        });
+    let raw_endpoint = select_primary_endpoint(
+        args.endpoint.as_deref(),
+        cfg.endpoint.as_deref(),
+        &cfg.endpoint_v4,
+        &cfg.endpoint_v6,
+        args.ipv4,
+        args.ipv6,
+    );
 
     let pq_enabled = !args.no_pq;
     let remote_addr = parse_endpoint(raw_endpoint, DEFAULT_ENDPOINT_PORT)?;
@@ -219,6 +224,33 @@ async fn main() -> Result<()> {
         cover_replay,
     )
     .await
+}
+
+/// Selects the primary endpoint while honoring `-4` / `-6` family constraints over saved `cfg.endpoint`.
+fn select_primary_endpoint<'a>(
+    cli_ep: Option<&'a str>,
+    saved_ep: Option<&'a str>,
+    v4_ep: &'a str,
+    v6_ep: &'a str,
+    force_v4: bool,
+    force_v6: bool,
+) -> &'a str {
+    if let Some(ep) = cli_ep {
+        return ep;
+    }
+    if let Some(ep) = saved_ep {
+        if let Ok(sock) = parse_endpoint(ep, DEFAULT_ENDPOINT_PORT) {
+            if (force_v6 && sock.is_ipv4()) || (force_v4 && sock.is_ipv6()) {
+                return if force_v6 { v6_ep } else { v4_ep };
+            }
+        }
+        return ep;
+    }
+    if force_v6 {
+        v6_ep
+    } else {
+        v4_ep
+    }
 }
 
 /// Resolves the effective TLS SNI and persists `--sni` changes to `config.json`.
@@ -265,17 +297,110 @@ async fn run_h2_mode(
     };
 
     let connect_uri = format!("https://{MASQUE_AUTHORITY}/");
-    let h2_tunnel = masque_h2::connect_h2(
-        remote_addr,
-        sni,
-        &connect_uri,
-        &client_cert_der,
-        &client_key_der,
-        &expected_spki_der,
-        args.insecure,
-        pq_enabled,
-    )
-    .await?;
+    let mut candidates = vec![remote_addr];
+    if args.endpoint.is_none() {
+        let mut ports = if cfg.endpoint_ports.is_empty() {
+            vec![443, 8443, 8095, 4443, 4500, 1701, 500]
+        } else {
+            cfg.endpoint_ports.clone()
+        };
+        if !ports.contains(&remote_addr.port()) {
+            ports.insert(0, remote_addr.port());
+        }
+        let mut ips = vec![remote_addr.ip()];
+        if !args.ipv6 && !args.ipv4 {
+            if let Ok(ip) = cfg.endpoint_v6.parse::<IpAddr>() {
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+            if let Ok(ip) = cfg.endpoint_v4.parse::<IpAddr>() {
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+        }
+        for p in ports {
+            for &ip in &ips {
+                let c = SocketAddr::new(ip, p);
+                if !candidates.contains(&c) {
+                    candidates.push(c);
+                }
+            }
+        }
+        candidates.truncate(6);
+    }
+
+    let mut connected_addr = remote_addr;
+    let mut h2_tunnel_opt = None;
+    let mut last_err = None;
+
+    for try_pq in if pq_enabled { vec![true, false] } else { vec![false] } {
+        if candidates.len() == 1 {
+            match masque_h2::connect_h2(
+                candidates[0],
+                sni,
+                &connect_uri,
+                client_cert_der,
+                client_key_der,
+                &expected_spki_der,
+                args.insecure,
+                try_pq,
+            )
+            .await
+            {
+                Ok(tunnel) => {
+                    connected_addr = candidates[0];
+                    h2_tunnel_opt = Some(tunnel);
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+            continue;
+        }
+
+        // Staggered parallel Happy Eyeballs race across all candidates (150ms stagger).
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, &cand) in candidates.iter().enumerate() {
+            let sni = sni.to_string();
+            let uri = connect_uri.clone();
+            let cert = client_cert_der.to_vec();
+            let key = client_key_der.to_vec();
+            let spki = expected_spki_der.to_vec();
+            let insecure = args.insecure;
+            join_set.spawn(async move {
+                if idx > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 150)).await;
+                    eprintln!("[H2][EYEBALLS] Racing {cand} (pq={try_pq}) ...");
+                }
+                let res = masque_h2::connect_h2(
+                    cand, &sni, &uri, &cert, &key, &spki, insecure, try_pq,
+                )
+                .await;
+                (cand, res)
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((cand, Ok(tunnel))) => {
+                    connected_addr = cand;
+                    h2_tunnel_opt = Some(tunnel);
+                    join_set.abort_all();
+                    break;
+                }
+                Ok((_, Err(err))) => last_err = Some(err),
+                Err(_) => {}
+            }
+        }
+        if h2_tunnel_opt.is_some() {
+            break;
+        }
+    }
+
+    let h2_tunnel = h2_tunnel_opt.ok_or_else(|| {
+        last_err.unwrap_or_else(|| anyhow!("all H2 Happy Eyeballs candidates failed"))
+    })?;
 
     let tun = Arc::new(tun_dev::create_tun_device_with_mtu(
         Some(cfg.ipv4.as_str()),
@@ -286,7 +411,7 @@ async fn run_h2_mode(
     let (tx_to_bridge, rx_from_h2) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
 
     let _route_guard =
-        route::RouteGuard::apply_with_fw("warp0", remote_addr.ip(), &cfg.exclude_ips, Some(0))
+        route::RouteGuard::apply_with_fw("warp0", connected_addr.ip(), &cfg.exclude_ips, Some(0))
             .map_err(|err| anyhow!("failed to configure routes: {err}"))?;
 
     let tun_bridge = Arc::clone(&tun);
@@ -367,4 +492,26 @@ pub(crate) fn read_first_pem_der(path: &Path) -> Result<Vec<u8>> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read PEM file: {}", path.display()))?;
     config::parse_pem_der(&raw).context("failed to parse PEM block")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_primary_endpoint_enforces_ip_family() {
+        let v4 = "162.159.192.7";
+        let v6 = "2606:4700:d0::a29f:c007";
+        let saved_v4 = Some("162.159.198.2:4500");
+        let saved_v6 = Some("[2606:4700:103::2]:8095");
+
+        // -6 must ignore saved IPv4 endpoint and return v6
+        assert_eq!(select_primary_endpoint(None, saved_v4, v4, v6, false, true), v6);
+        // -4 must ignore saved IPv6 endpoint and return v4
+        assert_eq!(select_primary_endpoint(None, saved_v6, v4, v6, true, false), v4);
+        // -6 keeps saved IPv6 endpoint when it's already IPv6
+        assert_eq!(select_primary_endpoint(None, saved_v6, v4, v6, false, true), saved_v6.unwrap());
+        // -e always wins
+        assert_eq!(select_primary_endpoint(Some("1.2.3.4:443"), saved_v6, v4, v6, false, true), "1.2.3.4:443");
+    }
 }

@@ -19,7 +19,8 @@ Commands:
 
 Options (connect):
   -e, --endpoint <IP[:PORT]>       Override endpoint address
-  -6, --ipv6                       Use IPv6 endpoint from config.json
+  -4, --ipv4                       Force IPv4 endpoint (ignore saved IPv6 endpoint)
+  -6, --ipv6                       Force IPv6 endpoint (ignore saved IPv4 endpoint)
       --h2                         Use HTTP/2 over TCP + BoringSSL
       --wg                         Use WireGuard (WARP 0xC0)
       --wg-legacy                  Use legacy WireGuard framing (0x01..0x04)
@@ -45,7 +46,8 @@ Options (register / refresh / rotate-keys / reset):
       --local-only                 Only delete local config.json without API DELETE (reset)
 
 Options (scan):
-  -6, --ipv6                       Scan IPv6 Anycast ranges instead of IPv4
+  -4, --ipv4                       Scan IPv4 Anycast ranges only (default: both IPv4 & IPv6)
+  -6, --ipv6                       Scan IPv6 Anycast ranges only (default: both IPv4 & IPv6)
       --h2                         Scan MASQUE H2/TLS endpoints (default)
       --wg                         Scan WireGuard 0xC0 endpoints
       --all                        Scan both H2/TLS and WireGuard 0xC0 endpoints
@@ -64,6 +66,7 @@ Examples:
 /// Holds parsed CLI options for establishing a tunnel connection.
 pub struct ConnectArgs {
     pub endpoint: Option<String>,
+    pub ipv4: bool,
     pub ipv6: bool,
     pub h2: bool,
     pub wg: bool,
@@ -87,6 +90,7 @@ impl Default for ConnectArgs {
     fn default() -> Self {
         Self {
             endpoint: None,
+            ipv4: false,
             ipv6: false,
             h2: false,
             h3: false,
@@ -229,7 +233,8 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
                 };
                 match flag {
                     "-h" | "--help" => return Ok(ParsedCommand::Help),
-                    "-6" | "--ipv6" => sargs.ipv6 = true,
+                    "-4" | "--ipv4" => sargs.family = scan::ScanFamily::V4,
+                    "-6" | "--ipv6" => sargs.family = scan::ScanFamily::V6,
                     "--h2" => sargs.proto = scan::ScanProto::H2,
                     "--wg" => sargs.proto = scan::ScanProto::Wg,
                     "--all" => sargs.proto = scan::ScanProto::All,
@@ -261,6 +266,7 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
             "-e" | "--endpoint" => {
                 out.endpoint = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
             }
+            "-4" | "--ipv4" => out.ipv4 = true,
             "-6" | "--ipv6" => out.ipv6 = true,
             "--h2" => out.h2 = true,
             "--wg" => out.wg = true,
@@ -299,6 +305,10 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
             other => bail!("unexpected argument '{other}' found\n\nUse `--help` for usage."),
         }
         idx += 1;
+    }
+
+    if out.ipv4 && out.ipv6 {
+        bail!("cannot combine -4/--ipv4 with -6/--ipv6");
     }
 
     Ok(ParsedCommand::Connect(out))
@@ -594,9 +604,17 @@ mod tests {
             parse_cli_args_from(&s(&["scan", "--all", "--save", "-6", "--limit", "12"])).unwrap(),
             ParsedCommand::Scan(scan::ScanArgs {
                 proto: scan::ScanProto::All,
-                ipv6: true,
+                family: scan::ScanFamily::V6,
                 limit: 12,
                 save: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_cli_args_from(&s(&["scan", "--wg", "-4"])).unwrap(),
+            ParsedCommand::Scan(scan::ScanArgs {
+                proto: scan::ScanProto::Wg,
+                family: scan::ScanFamily::V4,
                 ..
             })
         ));
@@ -604,6 +622,16 @@ mod tests {
             parse_cli_args_from(&s(&["reset", "--local-only"])).unwrap(),
             ParsedCommand::Reset { local_only: true, .. }
         ));
+        assert!(matches!(
+            parse_cli_args_from(&s(&["connect", "-4", "--h2"])).unwrap(),
+            ParsedCommand::Connect(ConnectArgs {
+                ipv4: true,
+                ipv6: false,
+                h2: true,
+                ..
+            })
+        ));
+        assert!(parse_cli_args_from(&s(&["connect", "-4", "-6"])).is_err());
         assert!(parse_cli_args_from(&s(&["connect", "--unknown-flag"])).is_err());
         assert!(parse_cli_args_from(&s(&["connect", "--mtu", "abc"])).is_err());
         assert!(parse_cli_args_from(&s(&["connect", "-e"])).is_err());
