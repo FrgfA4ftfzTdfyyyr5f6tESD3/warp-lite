@@ -179,9 +179,17 @@ pub fn set_interface_dns(guid: &GUID, ipv6: bool, servers: &[String]) -> Result<
     }
 }
 
-/// Flushes the Windows DNS resolver cache without spawning `ipconfig.exe`.
+#[link(name = "dnsapi")]
+unsafe extern "system" {
+    fn DnsFlushResolverCache() -> i32;
+}
+
+/// Flushes the Windows DNS resolver cache natively via `dnsapi.dll` (`DnsFlushResolverCache`).
 pub fn flush_dns_cache() {
-    let _ = std::process::Command::new("ipconfig")
-        .args(["/flushdns"])
-        .output();
+    let ok = unsafe { DnsFlushResolverCache() } != 0;
+    if ok {
+        println!("[ROUTE] * OK  | Flush DNS cache (native dnsapi)");
+    } else {
+        println!("[ROUTE] * ERR | Flush DNS cache (native dnsapi) failed");
+    }
 }
