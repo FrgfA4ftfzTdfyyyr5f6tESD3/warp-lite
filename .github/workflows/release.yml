@@ -1,4 +1,4 @@
-name: Release
+﻿name: Release
 
 on:
   push:
@@ -35,7 +35,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake clang libclang-dev pkg-config g++
           if [ "${{ matrix.target }}" = "x86_64-pc-windows-gnu" ]; then
-            sudo apt-get install -y mingw-w64 g++-mingw-w64-x86-64 zip
+            sudo apt-get install -y mingw-w64 g++-mingw-w64-x86-64 zip nasm
           fi
 
       - name: Install Rust toolchain
@@ -44,7 +44,13 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: |
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
+            LIBSTDCXX_DIR="$(dirname "$(g++ -print-file-name=libstdc++.a)")"
+            RUSTFLAGS="-L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
+          else
+            cargo build --release --target ${{ matrix.target }}
+          fi
 
       - name: Package artifact
         run: |
