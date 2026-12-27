@@ -5,9 +5,9 @@ body = """
 {% else %}\
     ## Unreleased
 {% endif %}\
-{% for group, commits in commits | group_by(attribute="group") %}
-### {{ group | upper_first }}
-{% for commit in commits %}
+{% for entry in commits | commit_groups(groups=commit_parsers_groups) %}
+### {{ entry.group | trim | upper_first }}
+{% for commit in entry.commits %}
 - {% if commit.scope %}**{{ commit.scope }}:** {% endif %}{{ commit.message | split(pat="\n") | first | trim }} ({{ commit.id | truncate(length=7, end="") }})\
 {% endfor %}
 {% endfor %}
@@ -19,16 +19,16 @@ trim = true
 
 [git]
 conventional_commits = true
-filter_unconventional = false
+filter_unconventional = true
 split_commits = false
 commit_parsers = [
   { message = "^feat", group = "🚀 Features" },
   { message = "^perf", group = "⚡ Performance" },
   { message = "^fix", group = "🐛 Bug Fixes" },
   { message = "^refactor", group = "♻️ Refactor" },
-  { message = "^docs", group = "📚 Documentation" },
-  { message = "^ci", group = "⚙️ CI / Build" },
-  { message = ".*", group = "Other" },
+  { message = "^docs", skip = true },
+  { message = "^ci", skip = true },
+  { message = "^chore", skip = true },
 ]
 filter_commits = false
 sort_commits = "newest"
