@@ -21,10 +21,18 @@ jobs:
             asset_name: warp-lite-linux-x86_64
             archive: tar.gz
             bin: warp-lite
+          - target: aarch64-unknown-linux-gnu
+            asset_name: warp-lite-linux-aarch64
+            archive: tar.gz
+            bin: warp-lite
           - target: x86_64-pc-windows-gnu
             asset_name: warp-lite-windows-x86_64
             archive: zip
             bin: warp-lite.exe
+          - target: aarch64-linux-android
+            asset_name: warp-lite-android-aarch64
+            archive: tar.gz
+            bin: warp-lite
 
     steps:
       - name: Checkout repository
@@ -36,6 +44,8 @@ jobs:
           sudo apt-get install -y build-essential cmake clang libclang-dev pkg-config g++
           if [ "${{ matrix.target }}" = "x86_64-pc-windows-gnu" ]; then
             sudo apt-get install -y mingw-w64 g++-mingw-w64-x86-64 zip nasm
+          elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
           fi
 
       - name: Install Rust toolchain
@@ -45,12 +55,38 @@ jobs:
 
       - name: Build release binary
         run: |
-          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
-            LIBSTDCXX_DIR="$(dirname "$(g++ -print-file-name=libstdc++.a)")"
-            RUSTFLAGS="-L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
-          else
-            cargo build --release --target ${{ matrix.target }}
-          fi
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-gnu)
+              LIBSTDCXX_DIR="$(dirname "$(g++ -print-file-name=libstdc++.a)")"
+              RUSTFLAGS="-L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
+              ;;
+            aarch64-unknown-linux-gnu)
+              export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+              export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+              export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+              export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+              LIBSTDCXX_DIR="$(dirname "$(aarch64-linux-gnu-g++ -print-file-name=libstdc++.a)")"
+              RUSTFLAGS="-L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
+              ;;
+            aarch64-linux-android)
+              NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME}}"
+              if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+                echo "Android NDK not found in runner environment"
+                exit 1
+              fi
+              export ANDROID_NDK_HOME="$NDK"
+              TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+              API=24
+              export CC_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang"
+              export CXX_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang++"
+              export AR_aarch64_linux_android="$TOOLCHAIN/bin/llvm-ar"
+              export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang"
+              cargo build --release --target ${{ matrix.target }}
+              ;;
+            *)
+              cargo build --release --target ${{ matrix.target }}
+              ;;
+          esac
 
       - name: Package artifact
         run: |
