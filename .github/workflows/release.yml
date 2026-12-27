@@ -29,10 +29,6 @@ jobs:
             asset_name: warp-lite-windows-x86_64
             archive: zip
             bin: warp-lite.exe
-          - target: aarch64-linux-android
-            asset_name: warp-lite-android-aarch64
-            archive: tar.gz
-            bin: warp-lite
 
     steps:
       - name: Checkout repository
@@ -67,23 +63,6 @@ jobs:
               export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
               LIBSTDCXX_DIR="$(dirname "$(aarch64-linux-gnu-g++ -print-file-name=libstdc++.a)")"
               RUSTFLAGS="-L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
-              ;;
-            aarch64-linux-android)
-              NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME}}"
-              if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
-                echo "Android NDK not found in runner environment"
-                exit 1
-              fi
-              export ANDROID_NDK_HOME="$NDK"
-              TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
-              API=24
-              export CC_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang"
-              export CXX_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang++"
-              export AR_aarch64_linux_android="$TOOLCHAIN/bin/llvm-ar"
-              export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang"
-              export BORING_BSSL_RUST_CPPLIB=c++_static
-              export RUSTFLAGS="-L native=$TOOLCHAIN/sysroot/usr/lib/aarch64-linux-android"
-              cargo build --release --target ${{ matrix.target }}
               ;;
             *)
               cargo build --release --target ${{ matrix.target }}
