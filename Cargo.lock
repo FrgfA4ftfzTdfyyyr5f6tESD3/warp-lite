@@ -1411,6 +1411,7 @@ dependencies = [
  "tokio",
  "tokio-boring",
  "tun-rs",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

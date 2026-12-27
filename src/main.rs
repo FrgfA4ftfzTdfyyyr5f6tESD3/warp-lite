@@ -21,10 +21,14 @@ mod packet;
 mod providers;
 mod register;
 mod route;
+#[cfg(windows)]
+mod route_windows;
 mod scan;
 mod tls;
 mod tun_dev;
 mod util;
+#[cfg(windows)]
+mod wfp_windows;
 mod wireguard;
 
 const CONFIG_PATH: &str = "config.json";

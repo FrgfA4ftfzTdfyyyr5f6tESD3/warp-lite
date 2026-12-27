@@ -12,6 +12,16 @@ tokio-boring = "5"
 socket2 = "0.5"
 boringtun = { version = "0.7", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Rpc",
+] }
+
 [profile.release]
 opt-level = 3
 lto = true
