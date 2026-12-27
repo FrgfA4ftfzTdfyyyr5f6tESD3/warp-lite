@@ -81,6 +81,8 @@ jobs:
               export CXX_aarch64_linux_android="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang++"
               export AR_aarch64_linux_android="$TOOLCHAIN/bin/llvm-ar"
               export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/bin/aarch64-linux-android${API}-clang"
+              export BORING_BSSL_RUST_CPPLIB=c++_static
+              export RUSTFLAGS="-L native=$TOOLCHAIN/sysroot/usr/lib/aarch64-linux-android"
               cargo build --release --target ${{ matrix.target }}
               ;;
             *)
