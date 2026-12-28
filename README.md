@@ -28,7 +28,7 @@ Minimal **7-crate** dependency footprint (`quiche`, `boring`, `tokio-boring`, `b
 | `--h2` | **WARP MASQUE HTTP/2** | TCP + BoringSSL `CONNECT-IP`; conditional ALPN (`[]` for the 4 official WARP SNIs, `h2` for custom SNIs) |
 | `--wg` | **WARP WireGuard (`0xC0`)** | Modern `0xc1`/`0xc2`/`0xc4` framing, 4-byte `session_affinity_tag`, random `mac2`, adaptive handshake padding |
 | `--wg-legacy` | **WARP WireGuard (Legacy)** | Standard `0x01..0x04` WireGuard framing against WARP |
-| `--proton [CC]` | **Proton WireGuard** | Direct connection from offline `proton.json` (random in `[CC]` if given, else active/saved server) |
+| `--proton [CC]` | **Proton WireGuard** | Direct connection from offline `proton.json` (rotates servers in `[CC]` if given, else active/saved server) |
 | `--wg-conf <PATH>` | **Custom `.conf` WireGuard** | Direct connection using any standard WireGuard `.conf` file via `boringtun` |
 
 ### 2. Chained & Roaming Modes (`--h2` Base)
@@ -37,22 +37,24 @@ Minimal **7-crate** dependency footprint (`quiche`, `boring`, `tokio-boring`, `b
 
 | Flags | Tunnel Path | Behavior |
 |---|---|---|
-| `--h2 --proton [CC]` *(or `--wg-conf`)* | `H2 (1450) -> WG -> warp0` | **Permanent 2-tunnel chain**: all traffic stays inside `H2` |
+| `--h2 --proton [CC]` *(or `--wg-conf`)* | `H2 (1480) -> WG -> warp0` | **Permanent 2-tunnel chain**: all traffic stays inside `H2` |
 | `--h2 --roam --proton [CC]` *(or `--wg-conf`)* | `H2 -> WG -> Direct UDP` | **2-tunnel WG roaming**: handshakes over `H2`, then roams to direct OS UDP and closes `H2` |
-| `--h2 --roam --proton [CC] --wg` | `H2 (1450) -> WG2 (1350) -> WARP-0xC0 -> Direct UDP` | **3-tunnel WARP WG roaming**: chains through `WG2`, then roams `WARP-0xC0` to direct OS UDP |
-| `--h2 --roam --proton [CC] --h3` | `H2 (1450) -> WG2 (1350) -> WARP H3 -> Direct UDP` | **3-tunnel QUIC/H3 migration**: uses `quic_migration` + pre-bound `SwitchableRelay` for passive NAT rebinding |
+| `--h2 --roam --proton [CC] --wg` | `H2 (1480) -> WG2 (1350) -> WARP-0xC0 -> Direct UDP` | **3-tunnel WARP WG roaming**: keeps `H2 & WG2` on standby until direct RX is verified (auto-retries Tunnel 3 on failure), then closes them |
+| `--h2 --roam --proton [CC] --h3` | `H2 (1480) -> WG2 (1400) -> WARP H3 -> Direct UDP` | **3-tunnel QUIC/H3 migration**: keeps `H2 & WG2` on standby until direct RX is verified (auto-retries Tunnel 3 on failure), then closes them |
 
 ---
 
 ## Endpoint Scanning (`endpoints.json`) & Proton Offline Cache
 
 - **`warp-lite scan [--h2 | --h3 | --wg | --all] [--limit <N>]`**:
-  - Scans both **IPv4 and IPv6** Cloudflare Anycast ranges concurrently and automatically saves **all** passing endpoints (sorted by RTT) to `endpoints.json` under `"h2"` and `"wireguard"` (persisting `"limit"`).
-  - When `connect` runs without `-e`, `warp-lite` automatically picks the fastest matching endpoint from `endpoints.json` (and races scanned H2 candidates in Happy Eyeballs), falling back to `config.json` if `endpoints.json` is absent.
+  - `--h2`: scans both **IPv4 and IPv6** Cloudflare Anycast ranges concurrently for `H2/TLS` (`endpoints.json["h2"]`).
+  - `--h3`: opens an in-RAM `H2` tunnel (`MTU=1450`, IPv6 with IPv4 fallback) to probe **both IPv4 and IPv6** `QUIC/H3` endpoints (`endpoints.json["quic"]`).
+  - `--wg`: scans `WireGuard 0xC0` endpoints across IPv4 & IPv6 (`endpoints.json["wireguard"]`).
+  - Endpoint selection during `connect` is **100% automatic** from `endpoints.json` (with standard-port expansion and `5s` multi-candidate handshake retry; `H3` skips IPs returning TLS `error_code: 296`).
 - **`warp-lite proton <login|sync|select|logout>`**:
   - `proton login`: SRP auth + 365-day persistent certificate saved to `proton.json`.
   - `proton sync`: fetches all online free servers across all countries, resolves both `A` (IPv4) and `AAAA` (IPv6 for `v4+v6` nodes) via Cloudflare/Google DoH, and caches everything in `proton.json`.
-  - `proton select [CC] [-4 | -6]`: 100% offline random server selection (globally or within `[CC]`) and persistent IPv4/IPv6 priority (`prefer_ipv6`) for Proton connections.
+  - `proton select [CC] [-4 | -6]`: 100% offline rotating server selection (globally or within `[CC]`) and persistent IPv4/IPv6 priority (`prefer_ipv6`) for Proton connections.
   - `proton logout`: revokes the certificate on Proton API and removes `proton.json` / `proton_wg.conf`.
 
 ---
