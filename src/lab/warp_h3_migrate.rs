@@ -143,7 +143,7 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
     args: &cli::ConnectArgs,
     wg_conf_path: &Path,
     pq_enabled: bool,
-    cover: Option<Arc<crate::cover::CoverReplay>>,
+    cover: Option<Arc<crate::dpi_bypass::cover::CoverReplay>>,
 ) -> Result<()> {
     let raw_h3_mtu = args.mtu.unwrap_or(MIGRATE_H3_MTU_MIN);
     if !(MIGRATE_H3_MTU_MIN..=MIGRATE_H3_MTU_MAX).contains(&raw_h3_mtu) {
@@ -476,13 +476,13 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
                             if let Some(replay) = cover.clone() {
                                 let prewarm_udp = Arc::clone(&direct_udp);
                                 prewarm_task = Some(tokio::spawn(async move {
-                                    crate::cover::send_lead_in(
+                                    crate::dpi_bypass::cover::send_lead_in(
                                         &prewarm_udp,
                                         &replay,
                                         "H3-MIGRATE-LAB",
                                     )
                                     .await?;
-                                    crate::cover::send_quic_v2_probe_with_count(
+                                    crate::dpi_bypass::cover::send_quic_v2_probe_with_count(
                                         &prewarm_udp,
                                         "H3-MIGRATE-LAB",
                                         replay.options.quic_probes,

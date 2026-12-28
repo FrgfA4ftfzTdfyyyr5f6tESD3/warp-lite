@@ -126,15 +126,15 @@ pub async fn run_h3_mode(
     tls_material: &tls::TlsMaterial,
     mtu: u16,
     pq_enabled: bool,
-    cover: Option<Arc<crate::cover::CoverReplay>>,
+    cover: Option<Arc<crate::dpi_bypass::cover::CoverReplay>>,
 ) -> Result<()> {
     println!("[CONNECT] Connecting to endpoint {remote_addr} ...");
 
     let udp = crate::build_connected_udp_socket(remote_addr, UDP_SOCKET_BUFFER_BYTES).await?;
     let local_addr = udp.local_addr().context("UDP local_addr failed")?;
     if let Some(ref replay) = cover {
-        crate::cover::send_lead_in(&udp, replay, "H3").await?;
-        crate::cover::send_quic_v2_probe_with_count(&udp, "H3", replay.options.quic_probes).await;
+        crate::dpi_bypass::cover::send_lead_in(&udp, replay, "H3").await?;
+        crate::dpi_bypass::cover::send_quic_v2_probe_with_count(&udp, "H3", replay.options.quic_probes).await;
     }
 
     let mut quic_cfg = build_quiche_config(tls_material, mtu, pq_enabled)?;

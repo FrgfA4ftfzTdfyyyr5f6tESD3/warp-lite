@@ -138,7 +138,7 @@ impl WireGuardProfile {
 pub async fn run_wireguard_mode(
     profile: WireGuardProfile,
     exclude_ips: &[String],
-    cover: Option<Arc<crate::cover::CoverReplay>>,
+    cover: Option<Arc<crate::dpi_bypass::cover::CoverReplay>>,
 ) -> Result<()> {
     let mtu = profile.mtu;
     let buf_len = usize::from(mtu).saturating_add(256).max(2048);
@@ -156,7 +156,7 @@ pub async fn run_wireguard_mode(
 
     let udp = crate::build_connected_udp_socket(profile.endpoint, WG_UDP_BUFFER_BYTES).await?;
     if let Some(ref replay) = cover {
-        crate::cover::send_lead_in(&udp, replay, "WG").await?;
+        crate::dpi_bypass::cover::send_lead_in(&udp, replay, "WG").await?;
     }
     let mut udp_buf = vec![0u8; buf_len];
     let mut enc_buf = vec![0u8; buf_len];

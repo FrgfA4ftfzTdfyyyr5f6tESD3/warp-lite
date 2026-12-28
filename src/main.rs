@@ -8,8 +8,8 @@ use tokio::net::UdpSocket;
 mod bridge;
 mod cli;
 mod config;
-mod cover;
 mod datagram;
+mod dpi_bypass;
 mod error;
 mod icmp;
 mod json;
@@ -43,7 +43,7 @@ async fn main() -> Result<()> {
     let cover_replay = args
         .cover_file
         .as_deref()
-        .map(|p| cover::CoverReplay::load(Path::new(p)).map(Arc::new))
+        .map(|p| dpi_bypass::cover::CoverReplay::load(Path::new(p)).map(Arc::new))
         .transpose()?;
 
     let proton_conf_path = if args.proton && args.wg_conf.is_none() {

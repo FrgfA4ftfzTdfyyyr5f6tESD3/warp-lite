@@ -22,7 +22,7 @@ pub async fn run_wg_roam_over_h2(
     args: &cli::ConnectArgs,
     wg_conf_path: &Path,
     pq_enabled: bool,
-    cover: Option<Arc<crate::cover::CoverReplay>>,
+    cover: Option<Arc<crate::dpi_bypass::cover::CoverReplay>>,
 ) -> Result<()> {
     let raw_wg_mtu = args.mtu.unwrap_or(ROAM_WG_MTU_MIN);
     if !(ROAM_WG_MTU_MIN..=ROAM_WG_MTU_MAX).contains(&raw_wg_mtu) {
@@ -117,7 +117,7 @@ pub async fn run_wg_roam_over_h2(
     ));
     let prewarm = async {
         if let Some(ref replay) = cover {
-            crate::cover::send_lead_in(&udp, replay, "ROAM-LAB").await
+            crate::dpi_bypass::cover::send_lead_in(&udp, replay, "ROAM-LAB").await
         } else {
             Ok(())
         }
