@@ -500,10 +500,55 @@ fn prompt_line(label: &str) -> Result<String> {
     Ok(buf.trim().to_string())
 }
 
+fn prompt_secret(label: &str) -> Result<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        unsafe extern "system" {
+            fn GetConsoleMode(hConsoleHandle: *mut core::ffi::c_void, lpMode: *mut u32) -> i32;
+            fn SetConsoleMode(hConsoleHandle: *mut core::ffi::c_void, dwMode: u32) -> i32;
+        }
+        const ENABLE_ECHO_INPUT: u32 = 0x0004;
+        print!("{label}");
+        io::stdout().flush()?;
+        let handle = io::stdin().as_raw_handle();
+        let mut mode: u32 = 0;
+        let has_console = unsafe { GetConsoleMode(handle, &mut mode) } != 0;
+        if has_console {
+            unsafe { SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) };
+        }
+        let mut buf = String::new();
+        let read_res = io::stdin().read_line(&mut buf);
+        if has_console {
+            unsafe { SetConsoleMode(handle, mode) };
+            println!();
+        }
+        read_res?;
+        return Ok(buf.trim().to_string());
+    }
+    #[cfg(not(windows))]
+    {
+        print!("{label}");
+        io::stdout().flush()?;
+        let disabled = std::process::Command::new("stty")
+            .arg("-echo")
+            .status()
+            .is_ok_and(|s| s.success());
+        let mut buf = String::new();
+        let read_res = io::stdin().read_line(&mut buf);
+        if disabled {
+            let _ = std::process::Command::new("stty").arg("echo").status();
+            println!();
+        }
+        read_res?;
+        Ok(buf.trim().to_string())
+    }
+}
+
 /// Interactive Proton VPN login (SRP-6a + optional 2FA) and 365-day persistent WireGuard certificate.
 pub async fn run_proton_login() -> Result<()> {
     let username = prompt_line("[PROTON] Username / Email: ")?;
-    let password = prompt_line("[PROTON] Password: ")?;
+    let password = prompt_secret("[PROTON] Password: ")?;
     if username.is_empty() || password.is_empty() {
         bail!("username and password cannot be empty");
     }
@@ -1001,8 +1046,12 @@ pub async fn load_or_refresh_wg_profile(
     country: Option<&str>,
     mtu: u16,
     allow_v4_fallback: bool,
+    prefer_ipv6_override: Option<bool>,
 ) -> Result<WireGuardProfile> {
     let mut session = ProtonSession::load(Path::new(PROTON_CONFIG_PATH))?;
+    if let Some(pref) = prefer_ipv6_override {
+        session.prefer_ipv6 = pref;
+    }
     let prefer_ipv6 = session.prefer_ipv6;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1123,7 +1172,6 @@ pub async fn load_or_refresh_wg_profile(
         mtu,
         keepalive_secs: 25,
         transport: WireGuardTransport::Standard,
-        is_warp: false,
     })
 }
 
@@ -1132,8 +1180,10 @@ pub async fn ensure_wg_conf_file(
     country: Option<&str>,
     mtu: u16,
     allow_v4_fallback: bool,
+    prefer_ipv6_override: Option<bool>,
 ) -> Result<std::path::PathBuf> {
-    let profile = load_or_refresh_wg_profile(country, mtu, allow_v4_fallback).await?;
+    let profile =
+        load_or_refresh_wg_profile(country, mtu, allow_v4_fallback, prefer_ipv6_override).await?;
     let conf_path = std::path::PathBuf::from(PROTON_WG_CONF_PATH);
     let priv_b64 = crate::util::b64_encode(&profile.private_key);
     let pub_b64 = crate::util::b64_encode(&profile.peer_public_key);

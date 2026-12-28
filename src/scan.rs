@@ -168,14 +168,19 @@ pub async fn run_scan(config_path: &str, args: ScanArgs) -> Result<()> {
             }
         }
         let per_family_limit = (effective_limit / 2).max(5);
-        for addr in build_masque_scan_targets(true, per_family_limit, &masque_ports) {
-            if !targets.contains(&addr) {
-                targets.push(addr);
+        let v6_targets = build_masque_scan_targets(true, per_family_limit, &masque_ports);
+        let v4_targets = build_masque_scan_targets(false, per_family_limit, &masque_ports);
+        let max_len = v6_targets.len().max(v4_targets.len());
+        for i in 0..max_len {
+            if let Some(&addr) = v6_targets.get(i) {
+                if !targets.contains(&addr) {
+                    targets.push(addr);
+                }
             }
-        }
-        for addr in build_masque_scan_targets(false, per_family_limit, &masque_ports) {
-            if !targets.contains(&addr) {
-                targets.push(addr);
+            if let Some(&addr) = v4_targets.get(i) {
+                if !targets.contains(&addr) {
+                    targets.push(addr);
+                }
             }
         }
         targets.truncate(effective_limit);

@@ -113,6 +113,13 @@ pub fn rand_u16_range(min_inclusive: u16, max_inclusive: u16) -> u16 {
     rand_range_usize(min_inclusive as usize, max_inclusive as usize) as u16
 }
 
+/// Returns `true` for transient UDP send buffer-full errors (`WSAENOBUFS` 10055, `ENOBUFS`, `WouldBlock`)
+/// where a single packet should be dropped instead of tearing down the tunnel.
+pub fn is_transient_udp_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::WouldBlock
+        || matches!(err.raw_os_error(), Some(10055) | Some(105) | Some(55))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,6 +139,16 @@ mod tests {
             assert_eq!(b64_encode(raw), enc);
             assert_eq!(b64_decode(enc).unwrap(), raw);
         }
+    }
+
+    #[test]
+    fn transient_udp_error_matches_nobufs_and_wouldblock() {
+        let nobufs = std::io::Error::from_raw_os_error(10055);
+        assert!(is_transient_udp_error(&nobufs));
+        let wb = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        assert!(is_transient_udp_error(&wb));
+        let fatal = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        assert!(!is_transient_udp_error(&fatal));
     }
 
     #[test]

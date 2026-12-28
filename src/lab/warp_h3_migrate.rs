@@ -43,10 +43,18 @@ impl SwitchableRelay {
 
     async fn send_pkt(&mut self, buf: &[u8]) -> Result<()> {
         if self.use_direct {
-            let n = self.direct_udp.send(buf).await.context("direct UDP send failed")?;
-            self.direct_tx_count += 1;
-            if self.direct_tx_count <= 5 {
-                println!("[H3-MIGRATE-LAB][TX->DIRECT] packet #{} ({n}B)", self.direct_tx_count);
+            match self.direct_udp.send(buf).await {
+                Ok(n) => {
+                    self.direct_tx_count += 1;
+                    if self.direct_tx_count <= 5 {
+                        println!(
+                            "[H3-MIGRATE-LAB][TX->DIRECT] packet #{} ({n}B)",
+                            self.direct_tx_count
+                        );
+                    }
+                }
+                Err(err) if crate::util::is_transient_udp_error(&err) => {}
+                Err(err) => return Err(err).context("direct UDP send failed"),
             }
         } else if let Err(err) = self.tx_tunnel2.try_send(buf.to_vec()) {
             eprintln!("[H3-MIGRATE-LAB][TX->WG2] channel drop: {err}");
@@ -434,7 +442,8 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
     let mut phase_tick = tokio::time::interval(Duration::from_millis(PHASE_PING_INTERVAL_MS));
     phase_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut prewarm_task: Option<tokio::task::JoinHandle<Result<()>>> = None;
-    let mut phase1_echoes = 0u64;
+    let mut phase2_dgram_rx_seen = false;
+    let mut rx_tun_dropped: u64 = 0;
     let mut _route_guard: Option<route::RouteGuard> = None;
     let mut _tun_keep: Option<Arc<tun_rs::AsyncDevice>> = None;
 
@@ -457,8 +466,8 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
             _ = tokio::signal::ctrl_c() => {
                 let st = conn.stats();
                 println!(
-                    "\n[SHUTDOWN] Ctrl+C received (quic_sent={}, quic_recv={}, lost={}), cleaning up routes and exiting...",
-                    st.sent, st.recv, st.lost
+                    "\n[SHUTDOWN] Ctrl+C received (quic_sent={}, quic_recv={}, lost={}, rx_tun_dropped={}), cleaning up routes and exiting...",
+                    st.sent, st.recv, st.lost, rx_tun_dropped
                 );
                 let _ = conn.close(true, 0x00, b"shutdown");
                 let _ = flush_quic_relay(&mut conn, &mut relay, &mut out_buf).await;
@@ -507,6 +516,8 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
                                 flow_id,
                                 remaining: remaining - 1,
                             }
+                        } else if prewarm_task.as_ref().is_some_and(|t| !t.is_finished()) {
+                            MigratePhase::Phase1Pinging { flow_id, remaining: 0 }
                         } else {
                             if let Some(task) = prewarm_task.take() {
                                 task.await.context("direct UDP pre-warm task panicked")??;
@@ -535,9 +546,9 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
                                 remaining: remaining - 1,
                             }
                         } else {
-                            if !relay.direct_rx_seen {
+                            if !relay.direct_rx_seen || !phase2_dgram_rx_seen {
                                 bail!(
-                                    "no QUIC response received on direct UDP socket during Phase 2 ({PHASE2_PING_COUNT} pings)"
+                                    "no decrypted QUIC DATAGRAM received on direct UDP socket during Phase 2 ({PHASE2_PING_COUNT} pings)"
                                 );
                             }
                             println!(
@@ -593,7 +604,7 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
                     from: h3_remote_addr,
                     to: relay.local_addr(),
                 };
-                for _ in 0..64 {
+                for _ in 0..32 {
                     match conn.recv(&mut recv_buf[..n], recv_info) {
                         Ok(_) | Err(quiche::Error::Done) => {}
                         Err(err) => {
@@ -679,23 +690,30 @@ pub async fn run_warp_h3_migrate_over_h2_chain(
                 }
 
                 while let Ok(len) = conn.dgram_recv(&mut dgram_buf) {
-                    if let Some((_fid, ip_pkt)) = datagram::unwrap_h3_dgram(&dgram_buf[..len]) {
-                        if let Some(ref sender) = tx_to_tun {
-                            let _ = sender.try_send(ip_pkt.to_vec());
-                        } else {
-                            let _ = &mut phase1_echoes;
+                    if let Some((fid, ip_pkt)) = datagram::unwrap_h3_dgram(&dgram_buf[..len]) {
+                        if fid == connect_flow_id {
+                            if let Some(ref sender) = tx_to_tun {
+                                if sender.try_send(ip_pkt.to_vec()).is_err() {
+                                    rx_tun_dropped += 1;
+                                }
+                            } else if matches!(phase, MigratePhase::Phase2DirectPinging { .. }) {
+                                phase2_dgram_rx_seen = true;
+                            }
                         }
                     }
                 }
 
                 flush_quic_relay(&mut conn, &mut relay, &mut out_buf).await?;
             }
-            maybe_dgram = rx_from_tun.recv() => {
+            maybe_dgram = rx_from_tun.recv(), if !conn.is_dgram_send_queue_full() => {
                 let Some(first) = maybe_dgram else {
                     break;
                 };
                 let _ = conn.dgram_send(&first);
                 for _ in 0..32 {
+                    if conn.is_dgram_send_queue_full() {
+                        break;
+                    }
                     match rx_from_tun.try_recv() {
                         Ok(more) => {
                             if conn.dgram_send(&more).is_err() {

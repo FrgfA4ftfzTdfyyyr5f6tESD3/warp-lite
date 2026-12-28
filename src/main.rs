@@ -37,6 +37,7 @@ const DEFAULT_ENDPOINT_PORT: u16 = 443;
 /// Runs the `warp-lite` MASQUE client entry point.
 #[tokio::main]
 async fn main() -> Result<()> {
+    let _timer_guard = platform::TimerResolutionGuard::new();
     let Some(args) = cli::handle_cli(CONFIG_PATH).await? else {
         return Ok(());
     };
@@ -46,12 +47,34 @@ async fn main() -> Result<()> {
         .map(|p| dpi_bypass::cover::CoverReplay::load(Path::new(p)).map(Arc::new))
         .transpose()?;
 
+    if args.nat64 && (args.proton || args.wg_conf.is_some()) {
+        if !args.roam {
+            bail!(
+                "3-tunnel NAT64 migration requires --roam (e.g. `connect --h2 --roam --proton --nat64 --h3`)"
+            );
+        }
+        if !args.h3 {
+            bail!(
+                "--nat64 with --wg-conf/--proton requires --h3 (Mode 3: H2 -> WG2 -> NAT64 -> WARP H3, then migrate onto H2 -> NAT64)"
+            );
+        }
+    }
+
+    let prefer_ipv6_override = if args.ipv4 {
+        Some(false)
+    } else if args.ipv6 {
+        Some(true)
+    } else {
+        None
+    };
+
     let proton_conf_path = if args.proton && args.wg_conf.is_none() {
         Some(
             providers::proton::ensure_wg_conf_file(
                 args.proton_country.as_deref(),
                 args.mtu.unwrap_or(1280),
                 args.h2,
+                prefer_ipv6_override,
             )
             .await?,
         )
@@ -259,6 +282,7 @@ async fn main() -> Result<()> {
         &tls_material,
         mtu,
         pq_enabled,
+        args.insecure,
         cover_replay,
     )
     .await

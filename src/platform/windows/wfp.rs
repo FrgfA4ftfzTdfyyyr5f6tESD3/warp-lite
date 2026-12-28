@@ -59,8 +59,8 @@ fn make_weight(weight: u8) -> FWP_VALUE0 {
 }
 
 impl WfpDnsGuard {
-    /// Installs dynamic WFP rules blocking port-53 DNS traffic except to `allowed_dns` and `warp-lite.exe`.
-    pub fn enable(allowed_dns: &[IpAddr]) -> Result<Self, String> {
+    /// Installs dynamic WFP rules blocking port-53/853 DNS traffic except to `allowed_dns` on `tun_luid` and `warp-lite.exe`.
+    pub fn enable(allowed_dns: &[IpAddr], tun_luid: u64) -> Result<Self, String> {
         unsafe {
             let mut session_name = to_wide_null("warp-lite");
             let mut session_desc = to_wide_null("warp-lite dynamic DNS leak guard");
@@ -93,7 +93,7 @@ impl WfpDnsGuard {
                 return Err(format!("FwpmTransactionBegin0 failed: 0x{status:08X}"));
             }
 
-            match guard.install_rules(allowed_dns) {
+            match guard.install_rules(allowed_dns, tun_luid) {
                 Ok(()) => {
                     let commit_status = FwpmTransactionCommit0(guard.session);
                     if commit_status != 0 {
@@ -112,7 +112,7 @@ impl WfpDnsGuard {
         }
     }
 
-    unsafe fn install_rules(&self, allowed_dns: &[IpAddr]) -> Result<(), String> {
+    unsafe fn install_rules(&self, allowed_dns: &[IpAddr], tun_luid: u64) -> Result<(), String> {
         unsafe {
             let mut p_name = to_wide_null("warp-lite");
             let mut p_desc = to_wide_null("warp-lite WFP provider");
@@ -148,7 +148,7 @@ impl WfpDnsGuard {
 
             self.permit_self_exe(15)?;
             self.block_all_dns(14)?;
-            self.permit_dns_servers(allowed_dns, 15)?;
+            self.permit_dns_servers(allowed_dns, tun_luid, 15)?;
             Ok(())
         }
     }
@@ -257,6 +257,14 @@ impl WfpDnsGuard {
                     },
                 },
                 FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT16,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { uint16: 853 },
+                    },
+                },
+                FWPM_FILTER_CONDITION0 {
                     fieldKey: FWPM_CONDITION_IP_PROTOCOL,
                     matchType: FWP_MATCH_EQUAL,
                     conditionValue: FWP_CONDITION_VALUE0 {
@@ -291,10 +299,22 @@ impl WfpDnsGuard {
     unsafe fn permit_dns_servers(
         &self,
         allowed_dns: &[IpAddr],
+        tun_luid: u64,
         weight: u8,
     ) -> Result<(), String> {
         unsafe {
+            let mut luid_storage = tun_luid;
             let base_conditions = [
+                FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_LOCAL_INTERFACE,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_UINT64,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            uint64: &mut luid_storage as *mut u64,
+                        },
+                    },
+                },
                 FWPM_FILTER_CONDITION0 {
                     fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
                     matchType: FWP_MATCH_EQUAL,
@@ -365,7 +385,7 @@ impl WfpDnsGuard {
                     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                     weight,
                     FWP_ACTION_PERMIT,
-                    0,
+                    FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
                     &cond_v4,
                 )?;
                 self.add_filter(
@@ -373,7 +393,7 @@ impl WfpDnsGuard {
                     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
                     weight,
                     FWP_ACTION_PERMIT,
-                    0,
+                    FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
                     &cond_v4,
                 )?;
             }
@@ -384,7 +404,7 @@ impl WfpDnsGuard {
                     FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                     weight,
                     FWP_ACTION_PERMIT,
-                    0,
+                    FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
                     &cond_v6,
                 )?;
                 self.add_filter(
@@ -392,7 +412,7 @@ impl WfpDnsGuard {
                     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
                     weight,
                     FWP_ACTION_PERMIT,
-                    0,
+                    FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
                     &cond_v6,
                 )?;
             }

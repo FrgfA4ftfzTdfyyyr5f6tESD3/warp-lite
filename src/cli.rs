@@ -31,7 +31,7 @@ Options (connect):
       --insecure                   Skip endpoint SPKI public key pinning in H2
       --no-pq                      Disable Post-Quantum key exchange
       --roam                       Enable migration/roaming in chained modes (without it: permanent)
-      --nat64 [IDX|CIDR]           Chain H2 -> NAT64 -> WARP (auto-tries all or picks 1..6/CIDR)
+      --nat64 [IDX|CIDR]           Chain H2 -> NAT64 -> WARP (auto-tries all or picks 1..8/CIDR)
       --warp-endpoint <IP[:PORT]>  Override WARP endpoint in 3-tunnel mode
       --sni <HOSTNAME>             Set and persist custom TLS SNI hostname
       --cover-file <PATH>          Replay Protocol 19 (.hex/.bin) cover on direct UDP

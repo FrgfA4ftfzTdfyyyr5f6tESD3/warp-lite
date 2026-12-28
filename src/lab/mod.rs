@@ -32,20 +32,30 @@ const WG_INIT_TAIL_MIN: usize = 80;
 const WG_INIT_TAIL_MAX: usize = 260;
 
 /// Holds the active in-memory `H2 -> net_raw` UDP transport tasks.
-pub(crate) struct H2NetstackTransport {
-    pub udp_read: mpsc::Receiver<(Vec<u8>, SocketAddr, SocketAddr)>,
-    pub udp_write: mpsc::Sender<(Vec<u8>, SocketAddr, SocketAddr)>,
+pub(crate) struct H2NetstackGuard {
     h2_task: JoinHandle<()>,
     stack_in_task: JoinHandle<()>,
     stack_out_task: JoinHandle<()>,
 }
 
-impl H2NetstackTransport {
-    /// Closes the background H2 and netstack tasks.
-    pub fn close(self) {
+impl Drop for H2NetstackGuard {
+    fn drop(&mut self) {
         self.stack_in_task.abort();
         self.stack_out_task.abort();
         self.h2_task.abort();
+    }
+}
+
+pub(crate) struct H2NetstackTransport {
+    pub udp_read: mpsc::Receiver<(Vec<u8>, SocketAddr, SocketAddr)>,
+    pub udp_write: mpsc::Sender<(Vec<u8>, SocketAddr, SocketAddr)>,
+    _guard: H2NetstackGuard,
+}
+
+impl H2NetstackTransport {
+    /// Closes the background H2 and netstack tasks.
+    pub fn close(self) {
+        drop(self);
     }
 }
 
@@ -155,9 +165,11 @@ pub(crate) async fn open_h2_netstack_with_mtu(
     Ok(H2NetstackTransport {
         udp_read,
         udp_write,
-        h2_task,
-        stack_in_task,
-        stack_out_task,
+        _guard: H2NetstackGuard {
+            h2_task,
+            stack_in_task,
+            stack_out_task,
+        },
     })
 }
 
@@ -400,6 +412,9 @@ pub(crate) async fn run_direct_roam_loop(
                         udp.send(out).await
                     };
                     if let Err(err) = send_res {
+                        if crate::util::is_transient_udp_error(&err) {
+                            continue;
+                        }
                         eprintln!("[{label}] timer UDP send error: {err}");
                         break;
                     }
@@ -423,6 +438,9 @@ pub(crate) async fn run_direct_roam_loop(
                             udp.send(out).await
                         };
                         if let Err(err) = send_res {
+                            if crate::util::is_transient_udp_error(&err) {
+                                continue;
+                            }
                             eprintln!("[{label}] UDP send error: {err}");
                             break;
                         }
@@ -448,7 +466,8 @@ pub(crate) async fn run_direct_roam_loop(
                         n, endpoint
                     );
                 }
-                let pkt_slice = if let Some(ref mut tag) = session_tag {
+                let mut candidate_tag = session_tag;
+                let pkt_slice = if let Some(ref mut tag) = candidate_tag {
                     match unframe_warp_0xc0_rx(&mut udp_buf[..n], tag) {
                         Some(slice) => slice,
                         None => continue,
@@ -456,7 +475,11 @@ pub(crate) async fn run_direct_roam_loop(
                 } else {
                     &udp_buf[..n]
                 };
-                match tunn.decapsulate(None, pkt_slice, &mut decap_buf) {
+                let decap_res = tunn.decapsulate(None, pkt_slice, &mut decap_buf);
+                if !matches!(decap_res, TunnResult::Err(_)) {
+                    session_tag = candidate_tag;
+                }
+                match decap_res {
                     TunnResult::WriteToTunnelV4(ip_pkt, _) | TunnResult::WriteToTunnelV6(ip_pkt, _) => {
                         let _ = tun.send(ip_pkt).await;
                     }

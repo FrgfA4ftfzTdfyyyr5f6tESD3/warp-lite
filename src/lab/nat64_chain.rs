@@ -488,7 +488,7 @@ async fn run_nat64_h3(
             candidates.len()
         );
 
-        let mut quic_cfg_b = masque_h3::build_quiche_config(quic_tls, raw_mtu, args.insecure)?;
+        let mut quic_cfg_b = masque_h3::build_quiche_config(quic_tls, raw_mtu, !args.no_pq)?;
         let scid = masque_h3::random_scid();
         let mut conn = quiche::connect(
             Some(sni),
@@ -987,7 +987,7 @@ pub async fn run_nat64_h3_migrate(
         nat64_ep,
     };
 
-    let mut quic_cfg_b = masque_h3::build_quiche_config(quic_tls, raw_mtu, args.insecure)?;
+    let mut quic_cfg_b = masque_h3::build_quiche_config(quic_tls, raw_mtu, !args.no_pq)?;
     let scid = masque_h3::random_scid();
     let mut conn = quiche::connect(Some(sni), &scid, wg2_local_addr, phase1_target, &mut quic_cfg_b)
         .map_err(|e| anyhow!("quiche::connect failed: {e}"))?;

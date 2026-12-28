@@ -236,14 +236,16 @@ impl RouteGuard {
             .filter_map(|s| s.trim().parse::<IpAddr>().ok())
             .collect();
 
+        let tun_luid_u64 = unsafe { tun_luid.Value };
         let fw_cancel = Arc::new(AtomicBool::new(false));
         let wfp_guard = Arc::new(Mutex::new(None));
         match fw_delay_secs {
-            Some(0) => apply_wfp_rules(&wfp_guard, &allowed_dns),
+            Some(0) => apply_wfp_rules(&wfp_guard, &allowed_dns, tun_luid_u64),
             Some(delay_secs) => spawn_delayed_fw_rules(
                 Arc::clone(&fw_cancel),
                 Arc::clone(&wfp_guard),
                 allowed_dns,
+                tun_luid_u64,
                 delay_secs,
             ),
             None => println!("[FW] Skipping DNS leak firewall rules."),
@@ -350,6 +352,7 @@ fn spawn_delayed_fw_rules(
     fw_cancel: Arc<AtomicBool>,
     wfp_guard: Arc<Mutex<Option<WfpDnsGuard>>>,
     allowed_dns: Vec<IpAddr>,
+    tun_luid: u64,
     delay_secs: u64,
 ) {
     thread::spawn(move || {
@@ -367,14 +370,18 @@ fn spawn_delayed_fw_rules(
         if fw_cancel.load(Ordering::SeqCst) {
             return;
         }
-        apply_wfp_rules(&wfp_guard, &allowed_dns);
+        apply_wfp_rules(&wfp_guard, &allowed_dns, tun_luid);
     });
 }
 
 /// Activates the dynamic WFP DNS-leak guard and flushes DNS cache.
 #[cfg(target_os = "windows")]
-fn apply_wfp_rules(wfp_guard: &Arc<Mutex<Option<WfpDnsGuard>>>, allowed_dns: &[IpAddr]) {
-    match WfpDnsGuard::enable(allowed_dns) {
+fn apply_wfp_rules(
+    wfp_guard: &Arc<Mutex<Option<WfpDnsGuard>>>,
+    allowed_dns: &[IpAddr],
+    tun_luid: u64,
+) {
+    match WfpDnsGuard::enable(allowed_dns, tun_luid) {
         Ok(guard) => {
             if let Ok(mut slot) = wfp_guard.lock() {
                 *slot = Some(guard);

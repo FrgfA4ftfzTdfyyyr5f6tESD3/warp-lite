@@ -341,6 +341,7 @@ pub async fn run_h2_io(
 
         loop {
             tokio::select! {
+                biased;
                 maybe_ctrl = ctrl_rx.recv() => {
                     let Some(ctrl_frame) = maybe_ctrl else { break; };
                     if tls_write.write_all(&ctrl_frame).await.is_err() {
@@ -350,6 +351,9 @@ pub async fn run_h2_io(
                         if tls_write.write_all(&more).await.is_err() {
                             return;
                         }
+                    }
+                    if tls_write.flush().await.is_err() {
+                        break;
                     }
                 }
                 maybe_dgram = rx_from_bridge.recv() => {
@@ -399,6 +403,9 @@ pub async fn run_h2_io(
                         }
                         offset += chunk_len;
                     }
+                    if tls_write.flush().await.is_err() {
+                        return;
+                    }
                 }
             }
         }
@@ -412,9 +419,10 @@ pub async fn run_h2_io(
     let rx_task = tokio::spawn(async move {
         let mut decoder = CapsuleDecoder::default();
         let mut unacked_window: u32 = 0;
+        let mut payload = Vec::with_capacity(65_536);
 
         loop {
-            let (ftype, flags, stream_id, payload) = match read_h2_frame(&mut tls_read).await {
+            let (ftype, flags, stream_id) = match read_h2_frame_into(&mut tls_read, &mut payload).await {
                 Ok(frame) => frame,
                 Err(err) => {
                     eprintln!("[H2] Receive stream error: {err}");
@@ -445,16 +453,13 @@ pub async fn run_h2_io(
                             1,
                             &unacked_window.to_be_bytes(),
                         );
-                        unacked_window = 0;
-                        let _ = ctrl_tx.try_send(wu);
+                        if ctrl_tx.try_send(wu).is_ok() {
+                            unacked_window = 0;
+                        }
                     }
 
-                    while let Some(ip_pkt) = decoder.next_datagram() {
-                        if tx_to_bridge
-                            .send(datagram::wrap_context_only(&ip_pkt))
-                            .await
-                            .is_err()
-                        {
+                    while let Some(dgram) = decoder.next_datagram_with_context() {
+                        if tx_to_bridge.send(dgram).await.is_err() {
                             return;
                         }
                     }
@@ -473,12 +478,12 @@ pub async fn run_h2_io(
                     }
                     let mut ack = Vec::with_capacity(H2_FRAME_HDR_LEN);
                     append_h2_frame(&mut ack, H2_TYPE_SETTINGS, H2_FLAG_ACK, 0, &[]);
-                    let _ = ctrl_tx.try_send(ack);
+                    let _ = ctrl_tx.send(ack).await;
                 }
                 H2_TYPE_PING if (flags & H2_FLAG_ACK) == 0 && payload.len() == 8 => {
                     let mut ack = Vec::with_capacity(H2_FRAME_HDR_LEN + 8);
                     append_h2_frame(&mut ack, H2_TYPE_PING, H2_FLAG_ACK, 0, &payload);
-                    let _ = ctrl_tx.try_send(ack);
+                    let _ = ctrl_tx.send(ack).await;
                 }
                 H2_TYPE_WINDOW_UPDATE if payload.len() == 4 => {
                     let inc = i64::from(u32::from_be_bytes([
@@ -505,9 +510,11 @@ pub async fn run_h2_io(
         }
     });
 
+    let mut tx_task = tx_task;
+    let mut rx_task = rx_task;
     tokio::select! {
-        _ = tx_task => {},
-        _ = rx_task => {},
+        _ = &mut tx_task => rx_task.abort(),
+        _ = &mut rx_task => tx_task.abort(),
     }
 
     Ok(())
@@ -589,6 +596,15 @@ fn append_h2_frame(buf: &mut Vec<u8>, ftype: u8, flags: u8, stream_id: u32, payl
 async fn read_h2_frame(
     reader: &mut ReadHalf<SslStream<TcpStream>>,
 ) -> Result<(u8, u8, u32, Vec<u8>)> {
+    let mut payload = Vec::new();
+    let (ftype, flags, stream_id) = read_h2_frame_into(reader, &mut payload).await?;
+    Ok((ftype, flags, stream_id, payload))
+}
+
+async fn read_h2_frame_into(
+    reader: &mut ReadHalf<SslStream<TcpStream>>,
+    payload: &mut Vec<u8>,
+) -> Result<(u8, u8, u32)> {
     let mut hdr = [0u8; H2_FRAME_HDR_LEN];
     reader.read_exact(&mut hdr).await?;
     let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
@@ -613,11 +629,11 @@ async fn read_h2_frame(
         let hex: String = preview.iter().map(|b| format!("{b:02x}")).collect();
         bail!("frame with invalid size ({len} bytes); preview text=\"{text}\", hex={hex}");
     }
-    let mut payload = vec![0u8; len];
+    payload.resize(len, 0);
     if len > 0 {
-        reader.read_exact(&mut payload).await?;
+        reader.read_exact(payload).await?;
     }
-    Ok((ftype, flags, stream_id, payload))
+    Ok((ftype, flags, stream_id))
 }
 
 fn strip_h2_padding(payload: &[u8], flags: u8) -> &[u8] {
@@ -717,7 +733,11 @@ fn decode_hpack_int(buf: &[u8], prefix_len: u8) -> Option<(usize, usize)> {
     loop {
         let b = *buf.get(i)?;
         i += 1;
-        val = val.checked_add(usize::from(b & 0x7F) << m)?;
+        if m >= usize::BITS as usize {
+            return None;
+        }
+        let shifted = usize::from(b & 0x7F).checked_shl(m as u32)?;
+        val = val.checked_add(shifted)?;
         m += 7;
         if (b & 0x80) == 0 {
             return Some((val, i));
@@ -748,31 +768,68 @@ fn append_capsule_from_dgram(buf: &mut Vec<u8>, dgram: &[u8]) {
 #[derive(Default)]
 pub struct CapsuleDecoder {
     buf: Vec<u8>,
+    read_pos: usize,
 }
 
 impl CapsuleDecoder {
     /// Appends newly received HTTP/2 DATA bytes to the internal capsule buffer.
     pub fn push(&mut self, data: &[u8]) {
+        if self.read_pos == self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+        }
         self.buf.extend_from_slice(data);
     }
 
-    /// Returns the next `DATAGRAM` capsule payload (IP packet), skipping unknown capsule types.
-    pub fn next_datagram(&mut self) -> Option<Vec<u8>> {
+    #[inline]
+    fn compact_if_needed(&mut self) {
+        if self.read_pos == self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+        } else if self.read_pos >= 32 * 1024 && self.read_pos * 2 >= self.buf.len() {
+            self.buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+    }
+
+    fn next_datagram_slice(&mut self) -> Option<(usize, usize)> {
         loop {
-            let (cap_type, off1) = peek_varint(&self.buf)?;
-            let (cap_len, off2) = peek_varint(&self.buf[off1..])?;
+            let unread = &self.buf[self.read_pos..];
+            let (cap_type, off1) = peek_varint(unread)?;
+            let (cap_len, off2) = peek_varint(&unread[off1..])?;
             let header_len = off1 + off2;
             let payload_len = usize::try_from(cap_len).ok()?;
             let total_len = header_len.checked_add(payload_len)?;
-            if self.buf.len() < total_len {
+            if unread.len() < total_len {
                 return None;
             }
-            let payload = self.buf[header_len..total_len].to_vec();
-            self.buf.drain(..total_len);
+            let start = self.read_pos + header_len;
+            let end = self.read_pos + total_len;
+            self.read_pos = end;
             if cap_type == CAPSULE_DATAGRAM {
-                return Some(payload);
+                return Some((start, end));
             }
+            self.compact_if_needed();
         }
+    }
+
+    /// Returns the next `DATAGRAM` capsule payload (IP packet), skipping unknown capsule types.
+    #[cfg(test)]
+    pub fn next_datagram(&mut self) -> Option<Vec<u8>> {
+        let (start, end) = self.next_datagram_slice()?;
+        let payload = self.buf[start..end].to_vec();
+        self.compact_if_needed();
+        Some(payload)
+    }
+
+    /// Returns the next `DATAGRAM` capsule payload prefixed with context-ID `0x00` in one allocation.
+    pub fn next_datagram_with_context(&mut self) -> Option<Vec<u8>> {
+        let (start, end) = self.next_datagram_slice()?;
+        let mut out = Vec::with_capacity(1 + (end - start));
+        out.push(0x00);
+        out.extend_from_slice(&self.buf[start..end]);
+        self.compact_if_needed();
+        Some(out)
     }
 }
 
@@ -1165,5 +1222,125 @@ mod tests {
         let _ = &mut decoder;
         drop(tx_in);
         io_task.abort();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn bench_h2_20mb_sustained_throughput() {
+        let group = boring::ec::EcGroup::from_curve_name(boring::nid::Nid::X9_62_PRIME256V1).unwrap();
+        let ec = boring::ec::EcKey::generate(&group).unwrap();
+        let pkey = PKey::from_ec_key(ec).unwrap();
+        let mut x509b = boring::x509::X509Builder::new().unwrap();
+        x509b.set_version(2).unwrap();
+        x509b.set_pubkey(&pkey).unwrap();
+        let nb = boring::asn1::Asn1Time::days_from_now(0).unwrap();
+        let na = boring::asn1::Asn1Time::days_from_now(1).unwrap();
+        x509b.set_not_before(&nb).unwrap();
+        x509b.set_not_after(&na).unwrap();
+        x509b.sign(&pkey, boring::hash::MessageDigest::sha256()).unwrap();
+        let cert = x509b.build();
+        let cert_der = cert.to_der().unwrap();
+        let key_der = pkey.private_key_to_der_pkcs8().unwrap();
+        let spki_der = pkey.public_key_to_der().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut acc = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+            acc.set_certificate(&cert).unwrap();
+            acc.set_private_key(&pkey).unwrap();
+            acc.set_alpn_select_callback(|_, client| {
+                boring::ssl::select_next_proto(b"\x02h2", client)
+                    .ok_or(boring::ssl::AlpnError::NOACK)
+            });
+            let tls = tokio_boring::accept(&acc.build(), tcp).await.unwrap();
+            let (mut tls_read, mut tls_write) = tokio::io::split(tls);
+            let mut preface = [0u8; H2_PREFACE.len()];
+            tls_read.read_exact(&mut preface).await.unwrap();
+
+            let mut srv_init = Vec::new();
+            let settings_payload = [0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00];
+            append_h2_frame(&mut srv_init, H2_TYPE_SETTINGS, 0, 0, &settings_payload);
+            append_h2_frame(&mut srv_init, H2_TYPE_WINDOW_UPDATE, 0, 0, &(32 * 1024 * 1024u32).to_be_bytes());
+            tls_write.write_all(&srv_init).await.unwrap();
+
+            loop {
+                let Ok((ftype, flags, sid, payload)) = read_h2_frame(&mut tls_read).await else { break; };
+                if ftype == H2_TYPE_SETTINGS && (flags & H2_FLAG_ACK) == 0 {
+                    let mut ack = Vec::new();
+                    append_h2_frame(&mut ack, H2_TYPE_SETTINGS, H2_FLAG_ACK, 0, &[]);
+                    let _ = tls_write.write_all(&ack).await;
+                } else if ftype == H2_TYPE_HEADERS && sid == 1 {
+                    let mut resp = Vec::new();
+                    let mut hpack = Vec::new();
+                    encode_hpack_literal(&mut hpack, b":status", b"200");
+                    append_h2_frame(&mut resp, H2_TYPE_HEADERS, H2_FLAG_END_HEADERS, 1, &hpack);
+                    let _ = tls_write.write_all(&resp).await;
+                    let _ = tls_write.flush().await;
+                } else if ftype == H2_TYPE_DATA && sid == 1 {
+                    let mut echo = Vec::new();
+                    let inc = (payload.len() as u32).to_be_bytes();
+                    append_h2_frame(&mut echo, H2_TYPE_WINDOW_UPDATE, 0, 0, &inc);
+                    append_h2_frame(&mut echo, H2_TYPE_WINDOW_UPDATE, 0, 1, &inc);
+                    append_h2_frame(&mut echo, H2_TYPE_DATA, 0, 1, &payload);
+                    if tls_write.write_all(&echo).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let tunnel = connect_h2_once(
+            addr,
+            "speed.cloudflare.com",
+            "https://cloudflareaccess.com/",
+            &cert_der,
+            &key_der,
+            &spki_der,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        let (tx_in, rx_in) = mpsc::channel(1024);
+        let (tx_out, mut rx_out) = mpsc::channel(1024);
+        let io_task = tokio::spawn(async move {
+            let _ = run_h2_io(tunnel, rx_in, tx_out).await;
+        });
+
+        // 16,000 x 1280B packets = 20.48 MB roundtrip (exceeds 16 MiB stream window)
+        const COUNT: usize = 16_000;
+        let pkt = crate::datagram::wrap_context_only(&[0x45; 1280]);
+        let start = std::time::Instant::now();
+        let sender = tokio::spawn(async move {
+            for _ in 0..COUNT {
+                tx_in.send(pkt.clone()).await.unwrap();
+            }
+            tx_in
+        });
+
+        let mut received = 0usize;
+        let mut total_bytes = 0usize;
+        while received < COUNT {
+            let got = tokio::time::timeout(std::time::Duration::from_secs(10), rx_out.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            total_bytes += got.len() - 1;
+            received += 1;
+        }
+        let elapsed = start.elapsed();
+        let mbps = (total_bytes as f64 * 8.0) / elapsed.as_secs_f64() / 1_000_000.0;
+        println!(
+            "[BENCH-H2] Echoed {} pkts ({:.2} MB) in {:?} -> {:.1} Mbps",
+            received,
+            total_bytes as f64 / 1_000_000.0,
+            elapsed,
+            mbps
+        );
+        let _tx_keep = sender.await.unwrap();
+        io_task.abort();
+        server_task.abort();
     }
 }

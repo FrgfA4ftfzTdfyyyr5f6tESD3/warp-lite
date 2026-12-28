@@ -104,9 +104,12 @@ async fn flush_quic_udp(
     loop {
         match conn.send(out_buf) {
             Ok((write, _send_info)) => {
-                udp.send(&out_buf[..write])
-                    .await
-                    .context("QUIC UDP send failed")?;
+                if let Err(err) = udp.send(&out_buf[..write]).await {
+                    if crate::util::is_transient_udp_error(&err) {
+                        break;
+                    }
+                    return Err(err).context("QUIC UDP send failed");
+                }
             }
             Err(quiche::Error::Done) => break,
             Err(err) => bail!("quiche conn.send failed: {err}"),
@@ -126,6 +129,7 @@ pub async fn run_h3_mode(
     tls_material: &tls::TlsMaterial,
     mtu: u16,
     pq_enabled: bool,
+    insecure: bool,
     cover: Option<Arc<crate::dpi_bypass::cover::CoverReplay>>,
 ) -> Result<()> {
     println!("[CONNECT] Connecting to endpoint {remote_addr} ...");
@@ -178,6 +182,17 @@ pub async fn run_h3_mode(
         flush_quic_udp(&mut conn, &udp, &mut out_buf).await?;
     }
 
+    if !insecure {
+        let peer_cert = conn
+            .peer_cert()
+            .context("H3 endpoint did not present a TLS certificate")?;
+        let expected_spki = crate::read_first_pem_der(std::path::Path::new("endpoint_pub_key.pem"))
+            .unwrap_or_else(|_| tls_material.endpoint_pub_key_spki_der.clone());
+        if !tls::verify_endpoint_key(peer_cert, &expected_spki) {
+            bail!("H3 endpoint SPKI public key mismatch (pass --insecure to skip pinning)");
+        }
+    }
+
     println!("Connected via raw quiche with mTLS!");
 
     // 2. Establish HTTP/3 and send MASQUE CONNECT-IP request.
@@ -195,6 +210,7 @@ pub async fn run_h3_mode(
 
     let (tx_to_quic, mut rx_from_tun) = mpsc::channel::<Vec<u8>>(1024);
     let mut tx_to_tun: Option<mpsc::Sender<Vec<u8>>> = None;
+    let mut rx_tun_dropped: u64 = 0;
     let mut _route_guard: Option<route::RouteGuard> = None;
     let mut _tun_keep: Option<Arc<tun_rs::AsyncDevice>> = None;
 
@@ -217,7 +233,11 @@ pub async fn run_h3_mode(
 
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                println!("\n[SHUTDOWN] Ctrl+C received, cleaning up routes and exiting...");
+                let st = conn.stats();
+                println!(
+                    "\n[SHUTDOWN] Ctrl+C received (quic_sent={}, quic_recv={}, lost={}, rx_tun_dropped={}), cleaning up routes and exiting...",
+                    st.sent, st.recv, st.lost, rx_tun_dropped
+                );
                 let _ = conn.close(true, 0x00, b"shutdown");
                 let _ = flush_quic_udp(&mut conn, &udp, &mut out_buf).await;
                 break;
@@ -330,7 +350,9 @@ pub async fn run_h3_mode(
                     if let Some((fid, ip_pkt)) = datagram::unwrap_h3_dgram(&dgram_buf[..len]) {
                         if fid == flow_id {
                             if let Some(ref sender) = tx_to_tun {
-                                let _ = sender.try_send(ip_pkt.to_vec());
+                                if sender.try_send(ip_pkt.to_vec()).is_err() {
+                                    rx_tun_dropped += 1;
+                                }
                             }
                         }
                     }
@@ -338,12 +360,15 @@ pub async fn run_h3_mode(
 
                 flush_quic_udp(&mut conn, &udp, &mut out_buf).await?;
             }
-            maybe_dgram = rx_from_tun.recv() => {
+            maybe_dgram = rx_from_tun.recv(), if !conn.is_dgram_send_queue_full() => {
                 let Some(first) = maybe_dgram else {
                     break;
                 };
                 let _ = conn.dgram_send(&first);
                 for _ in 0..64 {
+                    if conn.is_dgram_send_queue_full() {
+                        break;
+                    }
                     match rx_from_tun.try_recv() {
                         Ok(more) => {
                             if conn.dgram_send(&more).is_err() {
