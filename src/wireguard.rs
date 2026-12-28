@@ -13,8 +13,8 @@ use crate::{config, icmp, route, tun_dev};
 
 const WG_TIMER_INTERVAL: Duration = Duration::from_millis(250);
 const WG_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const WG_MULTI_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(5);
 const WG_UDP_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-const WG_DEFAULT_PORT: u16 = 2408;
 const WG_DEFAULT_KEEPALIVE_SECS: u16 = 25;
 const WG_WARP_TYPE_MASK: u8 = 0xC0;
 const WG_WARP_CONTROL_PACKET: u8 = 0xCF;
@@ -48,17 +48,10 @@ impl WireGuardProfile {
     /// Builds a `WireGuardProfile` from a Cloudflare WARP `WireGuardConfig`.
     pub fn from_warp_config(
         wg: &config::WireGuardConfig,
-        endpoint_override: Option<&str>,
-        use_ipv6: bool,
+        endpoint: SocketAddr,
         legacy: bool,
         mtu: u16,
     ) -> Result<Self> {
-        let raw_endpoint = endpoint_override.unwrap_or(if use_ipv6 {
-            &wg.endpoint_v6
-        } else {
-            &wg.endpoint_v4
-        });
-        let endpoint = crate::parse_endpoint(raw_endpoint, WG_DEFAULT_PORT)?;
         let ipv4 = parse_required_ip::<Ipv4Addr>(&wg.ipv4, "wireguard.ipv4")?;
         let ipv6 = parse_required_ip::<Ipv6Addr>(&wg.ipv6, "wireguard.ipv6")?;
 
@@ -137,57 +130,102 @@ pub async fn run_wireguard_mode(
     exclude_ips: &[String],
     cover: Option<Arc<crate::dpi_bypass::cover::CoverReplay>>,
 ) -> Result<()> {
+    let ep = profile.endpoint;
+    run_wireguard_with_candidates(vec![ep], profile, exclude_ips, cover).await
+}
+
+/// Tries WireGuard handshakes across `candidates` (`3s` timeout each when multiple exist),
+/// then initializes TUN, routes, and the packet loop on the first connected endpoint.
+pub async fn run_wireguard_with_candidates(
+    candidates: Vec<SocketAddr>,
+    mut profile: WireGuardProfile,
+    exclude_ips: &[String],
+    cover: Option<Arc<crate::dpi_bypass::cover::CoverReplay>>,
+) -> Result<()> {
     let mtu = profile.mtu;
     let buf_len = usize::from(mtu).saturating_add(256).max(2048);
-    let endpoint_ip = profile.endpoint.ip();
     let transport = profile.transport;
-
-    let mut tunn = Tunn::new(
-        StaticSecret::from(profile.private_key),
-        PublicKey::from(profile.peer_public_key),
-        profile.preshared_key,
-        Some(profile.keepalive_secs),
-        0,
-        None,
-    );
-
-    let udp = crate::build_connected_udp_socket(profile.endpoint, WG_UDP_BUFFER_BYTES).await?;
-    if let Some(ref replay) = cover {
-        crate::dpi_bypass::cover::send_lead_in(&udp, replay, "WG").await?;
-    }
-    let mut udp_buf = vec![0u8; buf_len];
-    let mut enc_buf = vec![0u8; buf_len];
-    let mut dec_buf = vec![0u8; buf_len];
-
+    let hs_timeout = if candidates.len() > 1 {
+        WG_MULTI_CANDIDATE_TIMEOUT
+    } else {
+        WG_HANDSHAKE_TIMEOUT
+    };
     let mode_label = match transport {
         WireGuardTransport::WarpModern => "WARP-0xC0",
         WireGuardTransport::Standard => "Standard",
     };
-    println!(
-        "[WG] Handshaking ({mode_label}) with {} (MTU: {}) ...",
-        profile.endpoint, mtu
-    );
 
-    let session_tag = tokio::time::timeout(
-        WG_HANDSHAKE_TIMEOUT,
-        complete_handshake(
-            &mut tunn,
-            &udp,
-            endpoint_ip,
-            transport,
-            &mut udp_buf,
-            &mut enc_buf,
-            &mut dec_buf,
-        ),
-    )
-    .await
-    .map_err(|_| {
-        anyhow!(
-            "WireGuard handshake timed out after {}s with {}",
-            WG_HANDSHAKE_TIMEOUT.as_secs(),
-            profile.endpoint
+    let mut udp_buf = vec![0u8; buf_len];
+    let mut enc_buf = vec![0u8; buf_len];
+    let mut dec_buf = vec![0u8; buf_len];
+    let total = candidates.len();
+    let mut connected = None;
+    let mut last_err = None;
+
+    for (idx, &cand_ep) in candidates.iter().enumerate() {
+        let mut tunn = Tunn::new(
+            StaticSecret::from(profile.private_key),
+            PublicKey::from(profile.peer_public_key),
+            profile.preshared_key,
+            Some(profile.keepalive_secs),
+            0,
+            None,
+        );
+        let udp = crate::build_connected_udp_socket(cand_ep, WG_UDP_BUFFER_BYTES).await?;
+        if let Some(ref replay) = cover {
+            crate::dpi_bypass::cover::send_lead_in(&udp, replay, "WG").await?;
+        }
+        println!(
+            "[WG] Handshaking ({mode_label}) {}/{} with {} (MTU: {}) ...",
+            idx + 1,
+            total,
+            cand_ep,
+            mtu
+        );
+        let res = tokio::time::timeout(
+            hs_timeout,
+            complete_handshake(
+                &mut tunn,
+                &udp,
+                cand_ep.ip(),
+                transport,
+                &mut udp_buf,
+                &mut enc_buf,
+                &mut dec_buf,
+            ),
         )
-    })??;
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow!(
+                "WireGuard handshake timed out after {}s with {}",
+                hs_timeout.as_secs(),
+                cand_ep
+            ))
+        });
+
+        match res {
+            Ok(session_tag) => {
+                profile.endpoint = cand_ep;
+                connected = Some((tunn, udp, session_tag));
+                break;
+            }
+            Err(err) => {
+                eprintln!(
+                    "[WG] Candidate {}/{} ({}) failed ({err:#}); trying next ...",
+                    idx + 1,
+                    total,
+                    cand_ep
+                );
+                last_err = Some(err);
+            }
+        }
+    }
+
+    let (tunn, udp, session_tag) = match connected {
+        Some(v) => v,
+        None => return Err(last_err.unwrap_or_else(|| anyhow!("all WireGuard candidates failed"))),
+    };
+    let endpoint_ip = profile.endpoint.ip();
 
     println!(
         "[WG] Handshake completed with {} (tag={session_tag:02x?})",

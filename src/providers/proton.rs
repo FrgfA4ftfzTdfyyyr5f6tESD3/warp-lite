@@ -385,7 +385,7 @@ async fn proton_api_request(
 
     let mut tls = connect_res.map_err(|err| {
         crate::anyhow!(
-            "{err}\n[PROTON] Tip: if vpn-api.proton.me is blocked on your direct ISP, connect WARP H2 first (`warp-lite connect --h2 --sni chatgpt.com --insecure`) in another terminal, then run this command."
+            "{err}\n[PROTON] Tip: if vpn-api.proton.me is blocked on your direct ISP, connect WARP H2 first (`warp-lite connect --h2 --sni chatgpt.com`) in another terminal, then run this command."
         )
     })?;
 
@@ -658,6 +658,7 @@ fn pick_random_server(
     servers: &[ProtonServer],
     country: Option<&str>,
     prefer_ipv6: bool,
+    avoid_name: Option<&str>,
 ) -> Option<ProtonServer> {
     let matching: Vec<&ProtonServer> = servers
         .iter()
@@ -689,8 +690,18 @@ fn pick_random_server(
     } else {
         matching
     };
-    let idx = crate::util::rand_range_usize(0, pool.len() - 1);
-    Some(pool[idx].clone())
+    let rotated: Vec<&ProtonServer> = if let Some(prev) = avoid_name {
+        let others: Vec<&ProtonServer> = pool.iter().copied().filter(|s| s.name != prev).collect();
+        if !others.is_empty() {
+            others
+        } else {
+            pool
+        }
+    } else {
+        pool
+    };
+    let idx = crate::util::rand_range_usize(0, rotated.len() - 1);
+    Some(rotated[idx].clone())
 }
 
 pub async fn fetch_servers(uid: &str, token: &str) -> Result<Vec<ProtonServer>> {
@@ -889,7 +900,7 @@ pub async fn run_proton_sync() -> Result<()> {
         .cloned()
     {
         session.apply_server(&updated_active);
-    } else if let Some(first) = pick_random_server(&session.servers, None, session.prefer_ipv6) {
+    } else if let Some(first) = pick_random_server(&session.servers, None, session.prefer_ipv6, None) {
         session.apply_server(&first);
     }
 
@@ -949,7 +960,12 @@ pub async fn run_proton_select(
         }
     }
 
-    let chosen = pick_random_server(&session.servers, country, session.prefer_ipv6)
+    let avoid = if !session.server_name.is_empty() {
+        Some(session.server_name.as_str())
+    } else {
+        None
+    };
+    let chosen = pick_random_server(&session.servers, country, session.prefer_ipv6, avoid)
         .context("no matching Proton VPN server found in cache")?;
     let chosen_load = chosen.load;
     session.apply_server(&chosen);
@@ -1061,22 +1077,27 @@ pub async fn load_or_refresh_wg_profile(
     let mut updated = false;
 
     if country.is_some() || session.server_entry_ip.is_empty() {
-        let already_active = !session.server_entry_ip.is_empty()
-            && country
-                .map(|cc| cc.eq_ignore_ascii_case(&session.server_country))
-                .unwrap_or(true);
-        if !already_active {
-            if session.servers.is_empty() {
-                bail!("no cached servers in '{PROTON_CONFIG_PATH}'; run `warp-lite proton sync` first");
-            }
-            let chosen = pick_random_server(&session.servers, country, prefer_ipv6).ok_or_else(|| {
-                let key = country.unwrap_or("").trim().to_ascii_uppercase();
-                crate::anyhow!(
-                    "country '{}' is not available. Available countries: {}",
-                    key,
-                    available_countries_str(&session.servers)
-                )
-            })?;
+        if session.servers.is_empty() {
+            bail!("no cached servers in '{PROTON_CONFIG_PATH}'; run `warp-lite proton sync` first");
+        }
+        let avoid = if country.is_some() && !session.server_name.is_empty() {
+            Some(session.server_name.as_str())
+        } else {
+            None
+        };
+        let chosen = pick_random_server(&session.servers, country, prefer_ipv6, avoid).ok_or_else(|| {
+            let key = country.unwrap_or("").trim().to_ascii_uppercase();
+            crate::anyhow!(
+                "country '{}' is not available. Available countries: {}",
+                key,
+                available_countries_str(&session.servers)
+            )
+        })?;
+        if chosen.name != session.server_name || session.server_entry_ip.is_empty() {
+            println!(
+                "[PROTON] Selected {} ({}, ipv6={})",
+                chosen.name, chosen.exit_country, chosen.ipv6
+            );
             session.apply_server(&chosen);
             updated = true;
         }

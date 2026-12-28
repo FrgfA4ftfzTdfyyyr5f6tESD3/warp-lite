@@ -22,6 +22,7 @@ pub const SCAN_ENDPOINTS_PATH: &str = "endpoints.json";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanProto {
     H2,
+    H3,
     Wg,
     All,
 }
@@ -47,6 +48,7 @@ impl Default for ScanArgs {
 pub struct ScanEndpointsStore {
     pub limit: usize,
     pub h2: Vec<String>,
+    pub quic: Vec<String>,
     pub wireguard: Vec<String>,
 }
 
@@ -84,6 +86,7 @@ impl ScanEndpointsStore {
         Self {
             limit,
             h2: read_list("h2"),
+            quic: read_list("quic"),
             wireguard: read_list("wireguard"),
         }
     }
@@ -94,6 +97,10 @@ impl ScanEndpointsStore {
             (
                 "h2".into(),
                 JsonValue::Array(self.h2.iter().cloned().map(JsonValue::String).collect()),
+            ),
+            (
+                "quic".into(),
+                JsonValue::Array(self.quic.iter().cloned().map(JsonValue::String).collect()),
             ),
             (
                 "wireguard".into(),
@@ -123,6 +130,117 @@ impl ScanEndpointsStore {
             .filter(|addr| (!force_v4 || addr.is_ipv4()) && (!force_v6 || addr.is_ipv6()))
             .collect()
     }
+
+    /// Returns parsed scanned QUIC/H3 endpoints from `endpoints.json["quic"]` matching the IP family.
+    pub fn scanned_quic_candidates(force_v4: bool, force_v6: bool) -> Vec<SocketAddr> {
+        let path = Path::new(SCAN_ENDPOINTS_PATH);
+        if !path.exists() {
+            return Vec::new();
+        }
+        let store = Self::load(path);
+        store
+            .quic
+            .iter()
+            .filter_map(|s| s.parse::<SocketAddr>().ok())
+            .filter(|addr| (!force_v4 || addr.is_ipv4()) && (!force_v6 || addr.is_ipv6()))
+            .collect()
+    }
+}
+
+const MASQUE_STANDARD_PORTS: &[u16] = &[443, 8443, 8095, 4443, 4500, 1701, 500];
+const WG_STANDARD_PORTS: &[u16] = &[2408, 500, 1701, 4500];
+
+/// Keeps scanned `IP:port` entries first, then expands each unique IP across standard ports.
+pub(crate) fn expand_endpoints_with_standard_ports(
+    scanned: Vec<SocketAddr>,
+    is_wg: bool,
+) -> Vec<SocketAddr> {
+    let ports = if is_wg {
+        WG_STANDARD_PORTS
+    } else {
+        MASQUE_STANDARD_PORTS
+    };
+    let mut expanded = Vec::with_capacity(scanned.len().saturating_mul(ports.len()));
+    let mut unique_ips = Vec::new();
+    for addr in scanned {
+        if !unique_ips.contains(&addr.ip()) {
+            unique_ips.push(addr.ip());
+        }
+        if !expanded.contains(&addr) {
+            expanded.push(addr);
+        }
+    }
+    for ip in unique_ips {
+        for &port in ports {
+            let cand = SocketAddr::new(ip, port);
+            if !expanded.contains(&cand) {
+                expanded.push(cand);
+            }
+        }
+    }
+    expanded
+}
+
+/// Resolves candidate endpoints strictly from `endpoints.json` (never `config.json`)
+/// and expands unique IPs across standard protocol ports.
+pub(crate) fn scanned_endpoint_list(
+    is_wg: bool,
+    force_v4: bool,
+    force_v6: bool,
+    shuffle: bool,
+) -> Result<Vec<SocketAddr>> {
+    let mut scanned = ScanEndpointsStore::scanned_candidates(is_wg, force_v4, force_v6);
+    if scanned.is_empty() {
+        let proto = if is_wg { "WireGuard" } else { "H2/H3" };
+        let scan_flag = if is_wg { "--wg" } else { "--h2" };
+        let family = if force_v6 {
+            "IPv6 "
+        } else if force_v4 {
+            "IPv4 "
+        } else {
+            ""
+        };
+        bail!(
+            "no {family}{proto} endpoints found in '{SCAN_ENDPOINTS_PATH}'; run `warp-lite scan {scan_flag}` first"
+        );
+    }
+    if shuffle && scanned.len() > 1 {
+        for i in (1..scanned.len()).rev() {
+            let j = crate::util::rand_range_usize(0, i);
+            scanned.swap(i, j);
+        }
+    }
+    Ok(expand_endpoints_with_standard_ports(scanned, is_wg))
+}
+
+/// Resolves QUIC/H3 candidate endpoints from `endpoints.json["quic"]` (falling back to `"h2"` if `"quic"` is empty).
+pub(crate) fn scanned_quic_endpoint_list(
+    force_v4: bool,
+    force_v6: bool,
+    shuffle: bool,
+) -> Result<Vec<SocketAddr>> {
+    let mut quic_list = ScanEndpointsStore::scanned_quic_candidates(force_v4, force_v6);
+    if !quic_list.is_empty() {
+        if shuffle && quic_list.len() > 1 {
+            for i in (1..quic_list.len()).rev() {
+                let j = crate::util::rand_range_usize(0, i);
+                quic_list.swap(i, j);
+            }
+        }
+        return Ok(quic_list);
+    }
+    scanned_endpoint_list(false, force_v4, force_v6, shuffle)
+}
+
+/// Resolves an endpoint strictly from `endpoints.json` (never `config.json`).
+pub(crate) fn pick_scanned_endpoint(
+    is_wg: bool,
+    force_v4: bool,
+    force_v6: bool,
+    random_pick: bool,
+) -> Result<SocketAddr> {
+    let list = scanned_endpoint_list(is_wg, force_v4, force_v6, random_pick)?;
+    Ok(list[0])
 }
 
 /// Scans Cloudflare Anycast endpoints (both IPv4 & IPv6) for H2/TLS and/or WireGuard 0xC0
@@ -295,15 +413,297 @@ pub async fn run_scan(config_path: &str, args: ScanArgs) -> Result<()> {
         }
     }
 
+    if matches!(args.proto, ScanProto::H3 | ScanProto::All) {
+        let (Some(cfg_ref), Some(tls_mat)) = (existing_cfg.as_ref(), tls_material.as_ref()) else {
+            println!("[SCAN-QUIC] Skipping H3/QUIC scan: `config.json` with mTLS credentials is required (`warp-lite register`).");
+            if args.proto == ScanProto::H3 {
+                bail!("`warp-lite scan --h3` requires `config.json` (run `warp-lite register` first)");
+            }
+            // Fall through to WG / save if All.
+            store.save(store_path)?;
+            return Ok(());
+        };
+        let quic_ports = merge_ports(&cfg_ref.endpoint_ports, MASQUE_STANDARD_PORTS);
+        let per_family_limit = (effective_limit / 2).max(10);
+        let h2_v6: Vec<SocketAddr> = store
+            .h2
+            .iter()
+            .filter_map(|s| s.parse::<SocketAddr>().ok())
+            .filter(|a| a.is_ipv6())
+            .collect();
+        let h2_v4: Vec<SocketAddr> = store
+            .h2
+            .iter()
+            .filter_map(|s| s.parse::<SocketAddr>().ok())
+            .filter(|a| a.is_ipv4())
+            .collect();
+        if h2_v6.is_empty() && h2_v4.is_empty() {
+            println!("[SCAN-QUIC] Skipping H3/QUIC scan: no H2 endpoints in '{SCAN_ENDPOINTS_PATH}' (run `warp-lite scan --h2` or `--all` first).");
+        } else {
+            let targets_v6 = build_masque_scan_targets(true, per_family_limit, &quic_ports);
+            let targets_v4 = build_masque_scan_targets(false, per_family_limit, &quic_ports);
+            let mut all_targets = Vec::with_capacity(targets_v6.len() + targets_v4.len());
+            let max_len = targets_v6.len().max(targets_v4.len());
+            for i in 0..max_len {
+                if let Some(&ep) = targets_v6.get(i) {
+                    all_targets.push(ep);
+                }
+                if let Some(&ep) = targets_v4.get(i) {
+                    all_targets.push(ep);
+                }
+            }
+
+            let quic_timeout = timeout.max(Duration::from_millis(3000));
+            let mut all_quic: Vec<(SocketAddr, Duration)> = Vec::new();
+            let mut h2_groups = Vec::new();
+            if !h2_v6.is_empty() {
+                h2_groups.push(("IPv6", h2_v6));
+            }
+            if !h2_v4.is_empty() {
+                h2_groups.push(("IPv4", h2_v4));
+            }
+
+            for (family_label, h2_list) in h2_groups {
+                let remaining: Vec<SocketAddr> = all_targets
+                    .iter()
+                    .copied()
+                    .filter(|t| !all_quic.iter().any(|(ok, _)| ok == t))
+                    .collect();
+                if remaining.is_empty() {
+                    break;
+                }
+                println!(
+                    "[SCAN-QUIC] Opening in-RAM {family_label} H2 tunnel (MTU=1450) to probe {} QUIC/H3 endpoints (IPv4+IPv6) ...",
+                    remaining.len()
+                );
+                let (res, completed_cleanly) = scan_quic_via_h2(
+                    h2_list,
+                    remaining,
+                    quic_timeout,
+                    &scan_sni,
+                    cfg_ref,
+                    Arc::clone(tls_mat),
+                )
+                .await;
+                for item in res {
+                    if !all_quic.iter().any(|(ok, _)| *ok == item.0) {
+                        all_quic.push(item);
+                    }
+                }
+                if completed_cleanly {
+                    break;
+                }
+                eprintln!("[SCAN-QUIC] {family_label} H2 tunnel did not complete; trying next H2 family ...");
+            }
+
+            all_quic.sort_by_key(|(_, rtt)| *rtt);
+            if all_quic.is_empty() {
+                println!("[SCAN-QUIC] No working QUIC/H3 endpoints found.");
+            } else {
+                store.quic = all_quic.iter().map(|(a, _)| a.to_string()).collect();
+                println!(
+                    "[SCAN-QUIC] {} working QUIC/H3 endpoints (sorted by RTT):",
+                    all_quic.len()
+                );
+                for (addr, rtt) in all_quic.iter().take(15) {
+                    println!(
+                        "  OK | {:<32} | rtt={:.1}ms",
+                        addr.to_string(),
+                        rtt.as_secs_f64() * 1000.0
+                    );
+                }
+            }
+        }
+    }
+
     store.save(store_path)?;
     println!(
-        "[SCAN] Saved results to '{SCAN_ENDPOINTS_PATH}' (limit={}, h2={}, wireguard={}).",
+        "[SCAN] Saved results to '{SCAN_ENDPOINTS_PATH}' (limit={}, h2={}, quic={}, wireguard={}).",
         store.limit,
         store.h2.len(),
+        store.quic.len(),
         store.wireguard.len()
     );
 
     Ok(())
+}
+
+async fn scan_quic_via_h2(
+    h2_candidates: Vec<SocketAddr>,
+    targets: Vec<SocketAddr>,
+    timeout: Duration,
+    sni: &str,
+    cfg: &Config,
+    tls_arc: Arc<tls::TlsMaterial>,
+) -> (Vec<(SocketAddr, Duration)>, bool) {
+    let Ok(local_v6) = cfg.ipv6.trim().parse::<Ipv6Addr>() else {
+        return (Vec::new(), false);
+    };
+    let Ok(local_v4) = cfg.ipv4.trim().parse::<Ipv4Addr>() else {
+        return (Vec::new(), false);
+    };
+
+    let mut h2_tunnel_opt = None;
+    for &cand in h2_candidates.iter().take(6) {
+        if let Ok(t) = masque_h2::connect_h2_once(
+            cand,
+            sni,
+            CONNECT_AUTHORITY,
+            &tls_arc.cert_der,
+            &tls_arc.key_der,
+            true,
+        )
+        .await
+        {
+            h2_tunnel_opt = Some(t);
+            break;
+        }
+    }
+    let Some(h2_tunnel) = h2_tunnel_opt else {
+        eprintln!("[SCAN-QUIC] Failed to open in-RAM H2 tunnel for QUIC scan.");
+        return (Vec::new(), false);
+    };
+
+    let (tx_to_h2, rx_from_stack) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
+    let (tx_to_stack, mut rx_from_h2) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
+
+    let h2_task = tokio::spawn(async move {
+        let _ = masque_h2::run_h2_io(h2_tunnel, rx_from_stack, tx_to_stack).await;
+    });
+
+    type DemuxMap = std::sync::Mutex<
+        std::collections::HashMap<u16, tokio::sync::mpsc::Sender<(Vec<u8>, SocketAddr)>>,
+    >;
+    let demux: Arc<DemuxMap> = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let demux_rx = Arc::clone(&demux);
+    let rx_task = tokio::spawn(async move {
+        while let Some(pkt) = rx_from_h2.recv().await {
+            let ip_pkt = crate::datagram::unwrap_context_only(&pkt).unwrap_or(&pkt);
+            if let Some(parsed) = crate::net_raw::parse_udp_packet(ip_pkt) {
+                let tx_opt = demux_rx
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&parsed.dst.port()).cloned());
+                if let Some(tx) = tx_opt {
+                    let _ = tx.try_send((parsed.payload.to_vec(), parsed.src));
+                }
+            }
+        }
+    });
+
+    let sem = Arc::new(Semaphore::new(MAX_SCAN_CONCURRENCY));
+    let mut set = tokio::task::JoinSet::new();
+    let sni_owned = sni.to_string();
+
+    for (idx, target) in targets.into_iter().enumerate() {
+        let sem = Arc::clone(&sem);
+        let demux = Arc::clone(&demux);
+        let tx_h2 = tx_to_h2.clone();
+        let tls_mat = Arc::clone(&tls_arc);
+        let sni_str = sni_owned.clone();
+        let local_ip = if target.is_ipv6() {
+            IpAddr::V6(local_v6)
+        } else {
+            IpAddr::V4(local_v4)
+        };
+        set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return None;
+            };
+            let local_port = 50000u16.wrapping_add((idx % 10000) as u16);
+            let local_addr = SocketAddr::new(local_ip, local_port);
+            let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<(Vec<u8>, SocketAddr)>(32);
+            if let Ok(mut g) = demux.lock() {
+                g.insert(local_port, pkt_tx);
+            }
+
+            let res = probe_quic_over_h2(
+                target,
+                local_addr,
+                &sni_str,
+                &tls_mat,
+                timeout,
+                &tx_h2,
+                &mut pkt_rx,
+            )
+            .await;
+
+            if let Ok(mut g) = demux.lock() {
+                g.remove(&local_port);
+            }
+            res.map(|rtt| (target, rtt))
+        });
+    }
+
+    let mut ok_list = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Some(item)) = joined {
+            ok_list.push(item);
+        }
+    }
+
+    let completed_cleanly = !tx_to_h2.is_closed() && !h2_task.is_finished();
+    rx_task.abort();
+    h2_task.abort();
+    ok_list.sort_by_key(|(_, rtt)| *rtt);
+    (ok_list, completed_cleanly)
+}
+
+async fn probe_quic_over_h2(
+    target: SocketAddr,
+    local_addr: SocketAddr,
+    sni: &str,
+    tls_material: &tls::TlsMaterial,
+    timeout: Duration,
+    tx_to_h2: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    pkt_rx: &mut tokio::sync::mpsc::Receiver<(Vec<u8>, SocketAddr)>,
+) -> Option<Duration> {
+    let mut quic_cfg = crate::masque_h3::build_quiche_config(tls_material, 1280, true).ok()?;
+    let scid = crate::masque_h3::random_scid();
+    let mut conn = quiche::connect(Some(sni), &scid, local_addr, target, &mut quic_cfg).ok()?;
+    let mut out_buf = [0u8; 1450];
+    let start = Instant::now();
+
+    let res = tokio::time::timeout(timeout, async {
+        loop {
+            loop {
+                match conn.send(&mut out_buf) {
+                    Ok((len, _)) => {
+                        let ip_pkt = crate::net_raw::build_udp_packet(
+                            local_addr,
+                            target,
+                            &out_buf[..len],
+                        )
+                        .ok()?;
+                        if ip_pkt.len() <= 1450 {
+                            let _ = tx_to_h2.send(ip_pkt).await;
+                        }
+                    }
+                    Err(quiche::Error::Done) => break,
+                    Err(_) => return None,
+                }
+            }
+            if conn.is_established() {
+                return Some(start.elapsed());
+            }
+            if conn.is_closed() {
+                return None;
+            }
+            let wait = conn.timeout().unwrap_or(Duration::from_millis(250));
+            tokio::select! {
+                maybe_pkt = pkt_rx.recv() => {
+                    let (mut payload, from) = maybe_pkt?;
+                    let recv_info = quiche::RecvInfo { from, to: local_addr };
+                    let _ = conn.recv(&mut payload, recv_info);
+                }
+                _ = tokio::time::sleep(wait) => {
+                    conn.on_timeout();
+                }
+            }
+        }
+    })
+    .await;
+    res.ok().flatten()
 }
 
 fn merge_ports(primary: &[u16], defaults: &[u16]) -> Vec<u16> {
@@ -473,14 +873,12 @@ async fn probe_h2_deep(
     let start = Instant::now();
     let tunnel = tokio::time::timeout(
         timeout,
-        masque_h2::connect_h2(
+        masque_h2::connect_h2_once(
             addr,
             sni,
             CONNECT_AUTHORITY,
             &tls_material.cert_der,
             &tls_material.key_der,
-            &[],
-            true,
             true,
         ),
     )
@@ -619,5 +1017,17 @@ mod tests {
         assert!(wg_v6.iter().all(|a| a.is_ipv6()));
 
         assert_eq!(merge_ports(&[443, 500], &[443, 8443, 500]), vec![443, 500, 8443]);
+
+        let ip1: SocketAddr = "162.159.198.2:443".parse().unwrap();
+        let ip2: SocketAddr = "162.159.198.3:8443".parse().unwrap();
+        let expanded_mq = expand_endpoints_with_standard_ports(vec![ip1, ip2], false);
+        assert_eq!(expanded_mq[0], ip1);
+        assert_eq!(expanded_mq[1], ip2);
+        assert_eq!(expanded_mq.len(), 2 * MASQUE_STANDARD_PORTS.len());
+
+        let wg1: SocketAddr = "162.159.192.8:2408".parse().unwrap();
+        let expanded_wg = expand_endpoints_with_standard_ports(vec![wg1], true);
+        assert_eq!(expanded_wg[0], wg1);
+        assert_eq!(expanded_wg.len(), WG_STANDARD_PORTS.len());
     }
 }

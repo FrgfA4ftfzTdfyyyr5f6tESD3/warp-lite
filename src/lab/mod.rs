@@ -1,5 +1,4 @@
 pub mod h2_wg_chain;
-pub mod nat64_chain;
 pub mod warp_h3_migrate;
 pub mod warp_wg_roam;
 pub mod wg_roam;
@@ -8,7 +7,6 @@ use crate::error::{Context, Error, Result};
 use crate::{anyhow, bail};
 use boringtun::noise::{Tunn, TunnResult};
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -17,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use crate::{cli, config, icmp, masque_h2, route, tls, tun_dev};
 
-pub(crate) const CHAIN_H2_MTU: usize = 1450;
+pub(crate) const CHAIN_H2_MTU: usize = 1480;
 pub(crate) const WG_UDP_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const WG_TIMER_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) const WG_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -72,45 +70,70 @@ pub(crate) async fn open_h2_netstack_with_mtu(
 ) -> Result<H2NetstackTransport> {
     let client_cert_der = &tls_material.cert_der;
     let client_key_der = &tls_material.key_der;
-    let expected_spki_der = if args.insecure {
-        Vec::new()
-    } else {
-        crate::read_first_pem_der(Path::new("endpoint_pub_key.pem"))
-            .unwrap_or_else(|_| tls_material.endpoint_pub_key_spki_der.clone())
-    };
 
     let connect_uri = format!("https://{authority}/");
+    let mut candidates = vec![h2_remote_addr];
+    if let Ok(scanned) = crate::scan::scanned_endpoint_list(
+        false,
+        args.ipv4,
+        args.ipv6,
+        false,
+    ) {
+        for ep in scanned {
+            if !candidates.contains(&ep) {
+                candidates.push(ep);
+            }
+        }
+        candidates.truncate(12);
+    }
+
     let mut last_err = None;
     let mut h2_tunnel_opt = None;
-    for attempt in 1..=3 {
-        match masque_h2::connect_h2(
-            h2_remote_addr,
-            sni,
-            &connect_uri,
-            &client_cert_der,
-            &client_key_der,
-            &expected_spki_der,
-            args.insecure,
-            pq_enabled,
-        )
-        .await
-        {
-            Ok(tunnel) => {
-                h2_tunnel_opt = Some(tunnel);
-                break;
-            }
-            Err(err) => {
-                let msg = format!("{err:#}");
-                let retryable =
-                    msg.contains("frame with invalid size") || msg.contains("connection reset");
-                if retryable && attempt < 3 {
-                    eprintln!(
-                        "[LAB][H2] Attempt {attempt}/3 failed ({msg}); retrying in 300ms ..."
-                    );
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+    if candidates.len() == 1 {
+        for attempt in 1..=3 {
+            match masque_h2::connect_h2_once(
+                candidates[0],
+                sni,
+                &connect_uri,
+                client_cert_der,
+                client_key_der,
+                pq_enabled,
+            )
+            .await
+            {
+                Ok(tunnel) => {
+                    h2_tunnel_opt = Some(tunnel);
+                    break;
+                }
+                Err(err) => {
+                    if attempt < 3 {
+                        eprintln!("[LAB][H2] Attempt {attempt}/3 on {} failed ({err:#}); retrying ...", candidates[0]);
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
                     last_err = Some(err);
-                } else {
-                    return Err(err);
+                }
+            }
+        }
+    } else {
+        let total = candidates.len();
+        for (idx, &cand) in candidates.iter().enumerate() {
+            match masque_h2::connect_h2_once(
+                cand,
+                sni,
+                &connect_uri,
+                client_cert_der,
+                client_key_der,
+                pq_enabled,
+            )
+            .await
+            {
+                Ok(tunnel) => {
+                    h2_tunnel_opt = Some(tunnel);
+                    break;
+                }
+                Err(err) => {
+                    eprintln!("[LAB][H2] Candidate {}/{total} ({cand}) failed ({err:#}); trying next ...", idx + 1);
+                    last_err = Some(err);
                 }
             }
         }
@@ -564,7 +587,7 @@ pub(super) fn resolve_strict_chain_ipv6(
     Ok(want_v6)
 }
 
-/// Validates that the resolved Tunnel 3 endpoint (including manual `--warp-endpoint`) matches the chain's IP family.
+/// Validates that the resolved Tunnel 3 endpoint matches the chain's IP family.
 pub(super) fn validate_t3_endpoint_family(
     label: &str,
     want_v6: bool,
@@ -606,7 +629,7 @@ mod tests {
         assert!(resolve_strict_chain_ipv6("TEST", v6_ep, v6_ep, false, true).is_err());
         assert!(resolve_strict_chain_ipv6("TEST", v4_ep, v4_ep, true, false).is_err());
 
-        // Mismatched Tunnel 3 endpoint (e.g. manual --warp-endpoint) fails
+        // Mismatched Tunnel 3 endpoint fails
         assert!(validate_t3_endpoint_family("TEST", true, v4_ep).is_err());
         assert!(validate_t3_endpoint_family("TEST", false, v6_ep).is_err());
     }

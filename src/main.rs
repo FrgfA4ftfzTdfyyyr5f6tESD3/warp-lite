@@ -32,7 +32,6 @@ const CONFIG_PATH: &str = "config.json";
 //const MASQUE_SERVER_NAME: &str = "consumer-masque.cloudflareclient.com";
 const MASQUE_SERVER_NAME: &str = "speed.cloudflare.com";
 const MASQUE_AUTHORITY: &str = "cloudflareaccess.com";
-const DEFAULT_ENDPOINT_PORT: u16 = 443;
 
 /// Runs the `warp-lite` MASQUE client entry point.
 #[tokio::main]
@@ -46,19 +45,6 @@ async fn main() -> Result<()> {
         .as_deref()
         .map(|p| dpi_bypass::cover::CoverReplay::load(Path::new(p)).map(Arc::new))
         .transpose()?;
-
-    if args.nat64 && (args.proton || args.wg_conf.is_some()) {
-        if !args.roam {
-            bail!(
-                "3-tunnel NAT64 migration requires --roam (e.g. `connect --h2 --roam --proton --nat64 --h3`)"
-            );
-        }
-        if !args.h3 {
-            bail!(
-                "--nat64 with --wg-conf/--proton requires --h3 (Mode 3: H2 -> WG2 -> NAT64 -> WARP H3, then migrate onto H2 -> NAT64)"
-            );
-        }
-    }
 
     let prefer_ipv6_override = if args.ipv4 {
         Some(false)
@@ -91,36 +77,13 @@ async fn main() -> Result<()> {
             let mut cfg = config::Config::load_from_file(CONFIG_PATH)?;
             let sni = resolve_and_persist_sni(&mut cfg, args.sni.as_deref())?;
             let tls_material = tls::prepare_tls_material(&cfg)?;
-            let h2_remote_addr = resolve_warp_endpoint(
-                args.endpoint.as_deref(),
-                cfg.endpoint.as_deref(),
-                &cfg.endpoint_v4,
-                &cfg.endpoint_v6,
+            let h2_remote_addr = scan::pick_scanned_endpoint(
                 false,
                 args.ipv4,
                 args.ipv6,
-                DEFAULT_ENDPOINT_PORT,
+                false,
             )?;
             let pq_enabled = !args.no_pq;
-            if args.nat64 {
-                if !args.roam {
-                    bail!("3-tunnel NAT64 migration requires --roam (e.g. `connect --h2 --roam --proton --nat64 --h3`)");
-                }
-                if !args.h3 {
-                    bail!("--nat64 with --wg-conf/--proton requires --h3 (Mode 3: H2 -> WG2 -> NAT64 -> WARP H3, then migrate onto H2 -> NAT64)");
-                }
-                return lab::nat64_chain::run_nat64_h3_migrate(
-                    h2_remote_addr,
-                    &sni,
-                    MASQUE_AUTHORITY,
-                    &mut cfg,
-                    &tls_material,
-                    &args,
-                    Path::new(conf_path),
-                    pq_enabled,
-                )
-                .await;
-            }
             if args.h3 {
                 if !args.roam {
                     bail!("3-tunnel migration to WARP H3 requires --roam (e.g. `connect --h2 --roam --proton --h3`)");
@@ -190,39 +153,6 @@ async fn main() -> Result<()> {
         return wireguard::run_wireguard_mode(profile, &[], cover_replay).await;
     }
 
-    if args.nat64 {
-        if !args.h2 || (args.wg == args.h3) {
-            bail!("--nat64 requires --h2 together with either --wg or --h3");
-        }
-        if args.roam {
-            bail!("2-tunnel `--h2 --nat64 --wg/--h3` is permanent and does not use `--roam`");
-        }
-        let mut cfg = config::Config::load_from_file(CONFIG_PATH)?;
-        let sni = resolve_and_persist_sni(&mut cfg, args.sni.as_deref())?;
-        let tls_material = tls::prepare_tls_material(&cfg)?;
-        let h2_remote_addr = resolve_warp_endpoint(
-            args.endpoint.as_deref(),
-            cfg.endpoint.as_deref(),
-            &cfg.endpoint_v4,
-            &cfg.endpoint_v6,
-            false,
-            args.ipv4,
-            args.ipv6,
-            DEFAULT_ENDPOINT_PORT,
-        )?;
-        let pq_enabled = !args.no_pq;
-        return lab::nat64_chain::run_nat64_chain(
-            h2_remote_addr,
-            &sni,
-            MASQUE_AUTHORITY,
-            &mut cfg,
-            &tls_material,
-            &args,
-            pq_enabled,
-        )
-        .await;
-    }
-
     let mtu = args.mtu.unwrap_or(tun_dev::TUN_MTU);
     let mut cfg = config::Config::load_from_file(CONFIG_PATH)?;
     let sni = resolve_and_persist_sni(&mut cfg, args.sni.as_deref())?;
@@ -230,51 +160,53 @@ async fn main() -> Result<()> {
         let wg_cfg = cfg.wireguard.as_ref().context(
             "config.json has no `wireguard` profile; run `warp-lite register --force` first",
         )?;
-        let wg_ep_sock = resolve_warp_endpoint(
-            args.endpoint.as_deref(),
-            wg_cfg.endpoint.as_deref(),
-            &wg_cfg.endpoint_v4,
-            &wg_cfg.endpoint_v6,
+        let mut wg_candidates = scan::scanned_endpoint_list(
             true,
             args.ipv4,
             args.ipv6,
-            2408,
+            false,
         )?;
-        let wg_ep_str = wg_ep_sock.to_string();
+        wg_candidates.truncate(12);
         let profile = wireguard::WireGuardProfile::from_warp_config(
             wg_cfg,
-            Some(&wg_ep_str),
-            args.ipv6,
+            wg_candidates[0],
             args.wg_legacy,
             mtu,
         )?;
-        println!("[CONNECT] Connecting via WireGuard (WARP) to {} ...", profile.endpoint);
-        return wireguard::run_wireguard_mode(profile, &cfg.exclude_ips, cover_replay).await;
+        println!(
+            "[CONNECT] Connecting via WireGuard (WARP, {} candidate(s), first={}) ...",
+            wg_candidates.len(),
+            profile.endpoint
+        );
+        return wireguard::run_wireguard_with_candidates(
+            wg_candidates,
+            profile,
+            &cfg.exclude_ips,
+            cover_replay,
+        )
+        .await;
     }
 
     let tls_material = tls::prepare_tls_material(&cfg)?;
     let src_ip: Ipv4Addr = parse_config_ip(&cfg.ipv4, "ipv4")?;
     let _: Ipv6Addr = parse_config_ip(&cfg.ipv6, "ipv6")?;
 
-    let remote_addr = resolve_warp_endpoint(
-        args.endpoint.as_deref(),
-        cfg.endpoint.as_deref(),
-        &cfg.endpoint_v4,
-        &cfg.endpoint_v6,
-        false,
-        args.ipv4,
-        args.ipv6,
-        DEFAULT_ENDPOINT_PORT,
-    )?;
-
     let pq_enabled = !args.no_pq;
     if args.h2 {
+        let candidates = scan::scanned_endpoint_list(false, args.ipv4, args.ipv6, false)?;
+        let remote_addr = candidates[0];
         println!("[CONNECT] Connecting via HTTP/2 (MASQUE/BoringSSL) to {remote_addr} ...");
         return run_h2_mode(remote_addr, &sni, &cfg, &tls_material, &args, mtu, pq_enabled).await;
     }
 
+    let mut candidates = scan::scanned_quic_endpoint_list(
+        args.ipv4,
+        args.ipv6,
+        false,
+    )?;
+    candidates.truncate(16);
     masque_h3::run_h3_mode(
-        remote_addr,
+        candidates,
         &sni,
         MASQUE_AUTHORITY,
         src_ip,
@@ -282,59 +214,9 @@ async fn main() -> Result<()> {
         &tls_material,
         mtu,
         pq_enabled,
-        args.insecure,
         cover_replay,
     )
     .await
-}
-
-/// Resolves a WARP endpoint, preferring `endpoints.json` when no `-e` override is given.
-#[allow(clippy::too_many_arguments)]
-fn resolve_warp_endpoint(
-    cli_ep: Option<&str>,
-    saved_ep: Option<&str>,
-    v4_ep: &str,
-    v6_ep: &str,
-    is_wg: bool,
-    force_v4: bool,
-    force_v6: bool,
-    default_port: u16,
-) -> Result<SocketAddr> {
-    if cli_ep.is_none() {
-        let scanned = scan::ScanEndpointsStore::scanned_candidates(is_wg, force_v4, force_v6);
-        if let Some(&first) = scanned.first() {
-            return Ok(first);
-        }
-    }
-    let raw = select_primary_endpoint(cli_ep, saved_ep, v4_ep, v6_ep, force_v4, force_v6);
-    parse_endpoint(raw, default_port)
-}
-
-/// Selects the primary endpoint while honoring `-4` / `-6` family constraints over saved `cfg.endpoint`.
-fn select_primary_endpoint<'a>(
-    cli_ep: Option<&'a str>,
-    saved_ep: Option<&'a str>,
-    v4_ep: &'a str,
-    v6_ep: &'a str,
-    force_v4: bool,
-    force_v6: bool,
-) -> &'a str {
-    if let Some(ep) = cli_ep {
-        return ep;
-    }
-    if let Some(ep) = saved_ep {
-        if let Ok(sock) = parse_endpoint(ep, DEFAULT_ENDPOINT_PORT) {
-            if (force_v6 && sock.is_ipv4()) || (force_v4 && sock.is_ipv6()) {
-                return if force_v6 { v6_ep } else { v4_ep };
-            }
-        }
-        return ep;
-    }
-    if force_v6 {
-        v6_ep
-    } else {
-        v4_ep
-    }
 }
 
 /// Resolves the effective TLS SNI and persists `--sni` changes to `config.json`.
@@ -373,51 +255,16 @@ async fn run_h2_mode(
 ) -> Result<()> {
     let client_cert_der = &tls_material.cert_der;
     let client_key_der = &tls_material.key_der;
-    let expected_spki_der = if args.insecure {
-        Vec::new()
-    } else {
-        read_first_pem_der(Path::new("endpoint_pub_key.pem"))
-            .unwrap_or_else(|_| tls_material.endpoint_pub_key_spki_der.clone())
-    };
 
     let connect_uri = format!("https://{MASQUE_AUTHORITY}/");
     let mut candidates = vec![remote_addr];
-    if args.endpoint.is_none() {
-        for c in scan::ScanEndpointsStore::scanned_candidates(false, args.ipv4, args.ipv6) {
+    if let Ok(scanned) = scan::scanned_endpoint_list(false, args.ipv4, args.ipv6, false) {
+        for c in scanned {
             if !candidates.contains(&c) {
                 candidates.push(c);
             }
         }
-        let mut ports = if cfg.endpoint_ports.is_empty() {
-            vec![443, 8443, 8095, 4443, 4500, 1701, 500]
-        } else {
-            cfg.endpoint_ports.clone()
-        };
-        if !ports.contains(&remote_addr.port()) {
-            ports.insert(0, remote_addr.port());
-        }
-        let mut ips = vec![remote_addr.ip()];
-        if !args.ipv6 && !args.ipv4 {
-            if let Ok(ip) = cfg.endpoint_v6.parse::<IpAddr>() {
-                if !ips.contains(&ip) {
-                    ips.push(ip);
-                }
-            }
-            if let Ok(ip) = cfg.endpoint_v4.parse::<IpAddr>() {
-                if !ips.contains(&ip) {
-                    ips.push(ip);
-                }
-            }
-        }
-        for p in ports {
-            for &ip in &ips {
-                let c = SocketAddr::new(ip, p);
-                if !candidates.contains(&c) {
-                    candidates.push(c);
-                }
-            }
-        }
-        candidates.truncate(6);
+        candidates.truncate(12);
     }
 
     let mut connected_addr = remote_addr;
@@ -432,8 +279,6 @@ async fn run_h2_mode(
                 &connect_uri,
                 client_cert_der,
                 client_key_der,
-                &expected_spki_der,
-                args.insecure,
                 try_pq,
             )
             .await
@@ -455,17 +300,12 @@ async fn run_h2_mode(
             let uri = connect_uri.clone();
             let cert = client_cert_der.to_vec();
             let key = client_key_der.to_vec();
-            let spki = expected_spki_der.to_vec();
-            let insecure = args.insecure;
             join_set.spawn(async move {
                 if idx > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 150)).await;
                     eprintln!("[H2][EYEBALLS] Racing {cand} (pq={try_pq}) ...");
                 }
-                let res = masque_h2::connect_h2(
-                    cand, &sni, &uri, &cert, &key, &spki, insecure, try_pq,
-                )
-                .await;
+                let res = masque_h2::connect_h2(cand, &sni, &uri, &cert, &key, try_pq).await;
                 (cand, res)
             });
         }
@@ -576,31 +416,4 @@ where
         .map_err(|err| anyhow!("invalid `{field}` in config.json ({ip}): {err}"))
 }
 
-/// Reads the first PEM block from a file and returns its decoded DER bytes.
-pub(crate) fn read_first_pem_der(path: &Path) -> Result<Vec<u8>> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read PEM file: {}", path.display()))?;
-    config::parse_pem_der(&raw).context("failed to parse PEM block")
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn select_primary_endpoint_enforces_ip_family() {
-        let v4 = "162.159.192.7";
-        let v6 = "2606:4700:d0::a29f:c007";
-        let saved_v4 = Some("162.159.198.2:4500");
-        let saved_v6 = Some("[2606:4700:103::2]:8095");
-
-        // -6 must ignore saved IPv4 endpoint and return v6
-        assert_eq!(select_primary_endpoint(None, saved_v4, v4, v6, false, true), v6);
-        // -4 must ignore saved IPv6 endpoint and return v4
-        assert_eq!(select_primary_endpoint(None, saved_v6, v4, v6, true, false), v4);
-        // -6 keeps saved IPv6 endpoint when it's already IPv6
-        assert_eq!(select_primary_endpoint(None, saved_v6, v4, v6, false, true), saved_v6.unwrap());
-        // -e always wins
-        assert_eq!(select_primary_endpoint(Some("1.2.3.4:443"), saved_v6, v4, v6, false, true), "1.2.3.4:443");
-    }
-}

@@ -1,7 +1,7 @@
 use crate::error::{Context, Result};
 use crate::{anyhow, bail};
 use boring::pkey::PKey;
-use boring::ssl::{SslConnector, SslMethod, SslRef, SslVerifyMode, SslVersion};
+use boring::ssl::{SslConnector, SslMethod, SslVerifyMode, SslVersion};
 use boring::x509::X509;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -67,8 +67,6 @@ pub async fn connect_h2(
     connect_uri: &str,
     client_cert_der: &[u8],
     client_key_der: &[u8],
-    expected_spki_der: &[u8],
-    insecure: bool,
     pq_enabled: bool,
 ) -> Result<H2Tunnel> {
     const MAX_ATTEMPTS: usize = 3;
@@ -80,8 +78,6 @@ pub async fn connect_h2(
             connect_uri,
             client_cert_der,
             client_key_der,
-            expected_spki_der,
-            insecure,
             pq_enabled,
         )
         .await
@@ -102,14 +98,12 @@ pub async fn connect_h2(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn connect_h2_once(
+pub(crate) async fn connect_h2_once(
     endpoint: SocketAddr,
     sni: &str,
     connect_uri: &str,
     client_cert_der: &[u8],
     client_key_der: &[u8],
-    expected_spki_der: &[u8],
-    insecure: bool,
     pq_enabled: bool,
 ) -> Result<H2Tunnel> {
     let use_h2_alpn = !OFFICIAL_WARP_SNIS.contains(&sni);
@@ -126,9 +120,6 @@ async fn connect_h2_once(
         .await
         .map_err(|e| anyhow!("BoringSSL handshake for H2 failed: {}", e))?;
 
-    if !insecure {
-        verify_endpoint_spki(tls_stream.ssl(), expected_spki_der)?;
-    }
     crate::tls::log_negotiated_tls("H2", tls_stream.ssl());
     let alpn = tls_stream.ssl().selected_alpn_protocol();
     let alpn_str = alpn
@@ -510,11 +501,18 @@ pub async fn run_h2_io(
         }
     });
 
-    let mut tx_task = tx_task;
-    let mut rx_task = rx_task;
+    struct AbortOnDrop(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+            self.1.abort();
+        }
+    }
+
+    let mut guard = AbortOnDrop(tx_task, rx_task);
     tokio::select! {
-        _ = &mut tx_task => rx_task.abort(),
-        _ = &mut rx_task => tx_task.abort(),
+        _ = &mut guard.0 => guard.1.abort(),
+        _ = &mut guard.1 => guard.0.abort(),
     }
 
     Ok(())
@@ -554,24 +552,6 @@ fn build_tls_connector(
     builder.set_verify(SslVerifyMode::NONE);
 
     Ok(builder.build())
-}
-
-/// Verifies that the peer certificate's SPKI DER bytes match the pinned endpoint public key.
-fn verify_endpoint_spki(ssl: &SslRef, expected_spki_der: &[u8]) -> Result<()> {
-    let peer_cert = ssl
-        .peer_certificate()
-        .ok_or_else(|| anyhow!("endpoint sent no certificate"))?;
-    let peer_spki = peer_cert
-        .public_key()
-        .context("extract peer public key")?
-        .public_key_to_der()
-        .context("encode peer public key to SPKI DER")?;
-    if peer_spki.as_slice() != expected_spki_der {
-        return Err(anyhow!(
-            "remote endpoint has a different public key than what we trust in config.json"
-        ));
-    }
-    Ok(())
 }
 
 fn parse_connect_uri(uri: &str) -> (&str, &str, &str) {
@@ -882,7 +862,6 @@ mod tests {
         let cert = x509b.build();
         let cert_der = cert.to_der().unwrap();
         let key_der = pkey.private_key_to_der_pkcs8().unwrap();
-        let spki_der = pkey.public_key_to_der().unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -946,8 +925,6 @@ mod tests {
             "https://cloudflareaccess.com/",
             &cert_der,
             &key_der,
-            &spki_der,
-            false,
             true,
         )
         .await
@@ -988,7 +965,6 @@ mod tests {
         let cert = x509b.build();
         let cert_der = cert.to_der().unwrap();
         let key_der = pkey.private_key_to_der_pkcs8().unwrap();
-        let spki_der = pkey.public_key_to_der().unwrap();
 
         // 1. Verify HTTP/1.1 400 Bad Request produces preview text error
         let bad_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1014,8 +990,6 @@ mod tests {
             "https://cloudflareaccess.com/",
             &cert_der,
             &key_der,
-            &spki_der,
-            false,
             true,
         )
         .await
@@ -1071,8 +1045,6 @@ mod tests {
             "https://cloudflareaccess.com/",
             &cert_der,
             &key_der,
-            &spki_der,
-            false,
             true,
         )
         .await
@@ -1144,7 +1116,6 @@ mod tests {
         let cert = x509b.build();
         let cert_der = cert.to_der().unwrap();
         let key_der = pkey.private_key_to_der_pkcs8().unwrap();
-        let spki_der = pkey.public_key_to_der().unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1193,8 +1164,6 @@ mod tests {
             "https://cloudflareaccess.com/",
             &cert_der,
             &key_der,
-            &spki_der,
-            false,
             true,
         )
         .await
@@ -1241,7 +1210,6 @@ mod tests {
         let cert = x509b.build();
         let cert_der = cert.to_der().unwrap();
         let key_der = pkey.private_key_to_der_pkcs8().unwrap();
-        let spki_der = pkey.public_key_to_der().unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1297,8 +1265,6 @@ mod tests {
             "https://cloudflareaccess.com/",
             &cert_der,
             &key_der,
-            &spki_der,
-            false,
             true,
         )
         .await

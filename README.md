@@ -1,6 +1,6 @@
 # warp-lite
 
-A lightweight, userspace Cloudflare WARP & Proton VPN client in Rust supporting **MASQUE (HTTP/3 & HTTP/2)**, **WireGuard (WARP `0xC0` & Standard)**, **clean-room Proton VPN SRP auth + offline server cache**, **Anycast endpoint scanning (`endpoints.json`)**, and **multi-tunnel chaining / NAT64 / migration over HTTP/2**.
+A lightweight, userspace Cloudflare WARP & Proton VPN client in Rust supporting **MASQUE (HTTP/3 & HTTP/2)**, **WireGuard (WARP `0xC0` & Standard)**, **clean-room Proton VPN SRP auth + offline server cache**, **Anycast endpoint scanning (`endpoints.json`)**, and **multi-tunnel chaining / migration over HTTP/2**.
 
 ---
 
@@ -31,7 +31,7 @@ Minimal **7-crate** dependency footprint (`quiche`, `boring`, `tokio-boring`, `b
 | `--proton [CC]` | **Proton WireGuard** | Direct connection from offline `proton.json` (random in `[CC]` if given, else active/saved server) |
 | `--wg-conf <PATH>` | **Custom `.conf` WireGuard** | Direct connection using any standard WireGuard `.conf` file via `boringtun` |
 
-### 2. Chained, Roaming & NAT64 Modes (`--h2` Base)
+### 2. Chained & Roaming Modes (`--h2` Base)
 
 > Without `--roam`, chained modes stay **permanent** (`H2` remains open). With `--roam`, `H2` shields the handshake and migrates/roams to the direct path.
 
@@ -41,14 +41,12 @@ Minimal **7-crate** dependency footprint (`quiche`, `boring`, `tokio-boring`, `b
 | `--h2 --roam --proton [CC]` *(or `--wg-conf`)* | `H2 -> WG -> Direct UDP` | **2-tunnel WG roaming**: handshakes over `H2`, then roams to direct OS UDP and closes `H2` |
 | `--h2 --roam --proton [CC] --wg` | `H2 (1450) -> WG2 (1350) -> WARP-0xC0 -> Direct UDP` | **3-tunnel WARP WG roaming**: chains through `WG2`, then roams `WARP-0xC0` to direct OS UDP |
 | `--h2 --roam --proton [CC] --h3` | `H2 (1450) -> WG2 (1350) -> WARP H3 -> Direct UDP` | **3-tunnel QUIC/H3 migration**: uses `quic_migration` + pre-bound `SwitchableRelay` for passive NAT rebinding |
-| `--h2 --nat64 [IDX\|CIDR] --wg` / `--h3` | `H2 -> NAT64 -> WARP (0xC0 or H3)` | **Permanent NAT64 chain**: omitting `[IDX\|CIDR]` auto-tests all 6 providers and saves the working prefix |
-| `--h2 --roam --proton [CC] --nat64 [IDX\|CIDR] --h3` | `H2 -> WG2 -> NAT64 -> WARP H3 -> H2+NAT64` | **3-tunnel NAT64 migration**: bootstraps over `WG2`, then migrates `WARP H3` onto `H2 -> NAT64` |
 
 ---
 
 ## Endpoint Scanning (`endpoints.json`) & Proton Offline Cache
 
-- **`warp-lite scan [--h2 | --wg | --all] [--limit <N>]`**:
+- **`warp-lite scan [--h2 | --h3 | --wg | --all] [--limit <N>]`**:
   - Scans both **IPv4 and IPv6** Cloudflare Anycast ranges concurrently and automatically saves **all** passing endpoints (sorted by RTT) to `endpoints.json` under `"h2"` and `"wireguard"` (persisting `"limit"`).
   - When `connect` runs without `-e`, `warp-lite` automatically picks the fastest matching endpoint from `endpoints.json` (and races scanned H2 candidates in Happy Eyeballs), falling back to `config.json` if `endpoints.json` is absent.
 - **`warp-lite proton <login|sync|select|logout>`**:
@@ -74,23 +72,19 @@ warp-lite register [--force]                 # Register MASQUE, WireGuard & quic
 warp-lite refresh                            # Refresh endpoints & keys from Cloudflare API
 warp-lite rotate-keys                        # Rotate P-256 & X25519 keys in-place
 warp-lite reset                              # Delete devices on Cloudflare and remove config.json
-warp-lite scan [--h2 | --wg | --all] [--limit <N>]
+warp-lite scan [--h2 | --h3 | --wg | --all] [--limit <N>]
 warp-lite proton <login | sync | select [CC] [-4|-6] | logout>
 warp-lite connect <PROTOCOL_FLAG> [OPTIONS]
 ```
 
 ### Connect Options
-- `-e, --endpoint <IP[:PORT]>` — Override Tunnel 1 endpoint (`IPv4:PORT` or `[IPv6]:PORT`)
 - `-4, --ipv4` / `-6, --ipv6` — Force IPv4 or IPv6 for Tunnel 1 / WARP
-- `--h3` / `--h2` / `--wg` / `--wg-legacy` — Select WARP transport protocol (or exit hop in 3-tunnel/NAT64)
+- `--h3` / `--h2` / `--wg` / `--wg-legacy` — Select WARP transport protocol (or exit hop in 3-tunnel mode)
 - `--proton [CC]` / `--wg-conf <PATH>` — Use Proton VPN (`proton.json`) or a standard `.conf` file
 - `--roam` — Enable migration/roaming in chained modes (without `--roam`, chains stay permanent)
-- `--nat64 [IDX|CIDR]` — Enable NAT64 chain (auto-tests all 6 providers if no index/CIDR is given)
-- `--warp-endpoint <IP[:PORT]>` — Override WARP endpoint in 3-tunnel mode
 - `--sni <HOST>` — Set and persist custom TLS SNI in `config.json`
 - `--cover-file <PATH>` — Replay Protocol 19 `.hex` / `.bin` cover traffic on direct UDP
 - `--mtu <576..=9000>` — Override TUN MTU (default `1280`)
-- `--insecure` — Skip SPKI public key pinning in H2 mode
 - `--no-pq` — Disable Post-Quantum TLS key exchange (`X25519MLKEM768`)
 
 ### Examples
@@ -101,7 +95,7 @@ warp-lite connect <PROTOCOL_FLAG> [OPTIONS]
 
 # 2) Direct WARP modes
 .\warp-lite.exe connect --h3
-.\warp-lite.exe connect --h2 --insecure
+.\warp-lite.exe connect --h2
 .\warp-lite.exe connect --wg
 
 # 3) Proton setup (one-time login & sync, then offline)
@@ -111,14 +105,10 @@ warp-lite connect <PROTOCOL_FLAG> [OPTIONS]
 
 # 4) Proton direct, 2-tunnel permanent, or roaming/3-tunnel migration
 .\warp-lite.exe connect --proton
-.\warp-lite.exe connect --h2 --proton NL --insecure
-.\warp-lite.exe connect --h2 --roam --proton NL --insecure
-.\warp-lite.exe connect --h2 --roam --proton NL --h3 --insecure
-.\warp-lite.exe connect --h2 --roam --proton NL --wg --insecure
-
-# 5) NAT64 chains
-.\warp-lite.exe connect --h2 --nat64 --wg --insecure
-.\warp-lite.exe connect --h2 --roam --proton --nat64 2 --h3 --insecure
+.\warp-lite.exe connect --h2 --proton NL
+.\warp-lite.exe connect --h2 --roam --proton NL
+.\warp-lite.exe connect --h2 --roam --proton NL --h3
+.\warp-lite.exe connect --h2 --roam --proton NL --wg
 ```
 
 ---

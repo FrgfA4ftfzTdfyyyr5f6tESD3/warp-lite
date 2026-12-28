@@ -70,16 +70,3 @@ pub fn log_negotiated_tls(proto: &str, ssl: &boring::ssl::SslRef) {
     };
     println!("[{proto}] TLS handshake: cipher={cipher}, group={group} ({tag})");
 }
-
-/// Verifies that a peer's DER certificate carries the expected SPKI public key.
-#[allow(dead_code)]
-pub fn verify_endpoint_key(peer_cert_der: &[u8], expected_spki_der: &[u8]) -> bool {
-    boring::x509::X509::from_der(peer_cert_der)
-        .and_then(|cert| cert.public_key())
-        .and_then(|pkey| pkey.public_key_to_der())
-        .map(|spki| spki == expected_spki_der)
-        .unwrap_or_else(|_| {
-            eprintln!("failed to parse peer certificate for key pinning");
-            false
-        })
-}

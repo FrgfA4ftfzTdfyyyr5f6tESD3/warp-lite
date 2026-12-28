@@ -19,20 +19,16 @@ Commands:
   reset        Delete device registrations on Cloudflare and remove config.json
 
 Options (connect):
-  -e, --endpoint <IP[:PORT]>       Override endpoint address
-  -4, --ipv4                       Force IPv4 endpoint (ignore saved IPv6 endpoint)
-  -6, --ipv6                       Force IPv6 endpoint (ignore saved IPv4 endpoint)
+  -4, --ipv4                       Force IPv4 endpoint (ignore IPv6 endpoints)
+  -6, --ipv6                       Force IPv6 endpoint (ignore IPv4 endpoints)
       --h3                         Use MASQUE HTTP/3 (QUIC) to WARP
       --h2                         Use HTTP/2 over TCP + BoringSSL to WARP
       --wg                         Use WireGuard (WARP 0xC0)
       --wg-legacy                  Use standard WireGuard framing (0x01..0x04)
       --wg-conf <PATH>             Use WireGuard with a standard .conf file
       --proton [CC]                Use Proton VPN session (random in [CC] or saved server)
-      --insecure                   Skip endpoint SPKI public key pinning in H2
       --no-pq                      Disable Post-Quantum key exchange
       --roam                       Enable migration/roaming in chained modes (without it: permanent)
-      --nat64 [IDX|CIDR]           Chain H2 -> NAT64 -> WARP (auto-tries all or picks 1..8/CIDR)
-      --warp-endpoint <IP[:PORT]>  Override WARP endpoint in 3-tunnel mode
       --sni <HOSTNAME>             Set and persist custom TLS SNI hostname
       --cover-file <PATH>          Replay Protocol 19 (.hex/.bin) cover on direct UDP
       --mtu <576..=9000>           Set TUN interface MTU
@@ -44,14 +40,15 @@ Options (register):
 
 Options (scan):
       --h2                         Scan MASQUE H2/TLS endpoints (default, IPv4+IPv6)
+      --h3                         Scan MASQUE QUIC/H3 endpoints via an in-RAM H2 tunnel
       --wg                         Scan WireGuard 0xC0 endpoints (IPv4+IPv6)
-      --all                        Scan both H2/TLS and WireGuard 0xC0 endpoints (IPv4+IPv6)
+      --all                        Scan H2/TLS, QUIC/H3, and WireGuard 0xC0 endpoints (IPv4+IPv6)
       --limit <N>                  Maximum candidate endpoints per protocol (persisted in endpoints.json)
 
 Examples:
   warp-lite connect --h3
-  warp-lite connect --h2 --insecure -e [2606:4700:103::2]:443
-  warp-lite connect --h2 --proton NL --roam --insecure
+  warp-lite connect --h2 -6
+  warp-lite connect --h2 --proton NL --roam
   warp-lite register --force
   warp-lite refresh
   warp-lite rotate-keys
@@ -60,7 +57,6 @@ Examples:
 
 /// Holds parsed CLI options for establishing a tunnel connection.
 pub struct ConnectArgs {
-    pub endpoint: Option<String>,
     pub ipv4: bool,
     pub ipv6: bool,
     pub h2: bool,
@@ -69,13 +65,9 @@ pub struct ConnectArgs {
     pub wg_conf: Option<String>,
     pub proton: bool,
     pub proton_country: Option<String>,
-    pub insecure: bool,
     pub no_pq: bool,
     pub roam: bool,
     pub h3: bool,
-    pub nat64: bool,
-    pub nat64_prefix: Option<String>,
-    pub warp_endpoint: Option<String>,
     pub sni: Option<String>,
     pub cover_file: Option<String>,
     pub mtu: Option<u16>,
@@ -85,7 +77,6 @@ impl Default for ConnectArgs {
     /// Returns default `connect` options with `mtu` unset.
     fn default() -> Self {
         Self {
-            endpoint: None,
             ipv4: false,
             ipv6: false,
             h2: false,
@@ -95,12 +86,8 @@ impl Default for ConnectArgs {
             wg_conf: None,
             proton: false,
             proton_country: None,
-            insecure: false,
             no_pq: false,
             roam: false,
-            nat64: false,
-            nat64_prefix: None,
-            warp_endpoint: None,
             sni: None,
             cover_file: None,
             mtu: None,
@@ -206,6 +193,7 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
                 match flag {
                     "-h" | "--help" => return Ok(ParsedCommand::Help),
                     "--h2" => sargs.proto = scan::ScanProto::H2,
+                    "--h3" => sargs.proto = scan::ScanProto::H3,
                     "--wg" => sargs.proto = scan::ScanProto::Wg,
                     "--all" => sargs.proto = scan::ScanProto::All,
                     "--limit" => {
@@ -261,9 +249,6 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
         match flag {
             "-h" | "--help" => return Ok(ParsedCommand::Help),
             "-V" | "--version" => return Ok(ParsedCommand::Version),
-            "-e" | "--endpoint" => {
-                out.endpoint = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
-            }
             "-4" | "--ipv4" => out.ipv4 = true,
             "-6" | "--ipv6" => out.ipv6 = true,
             "--h2" => out.h2 = true,
@@ -283,24 +268,9 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
                     }
                 }
             }
-            "--insecure" => out.insecure = true,
             "--no-pq" => out.no_pq = true,
             "--roam" => out.roam = true,
             "--h3" => out.h3 = true,
-            "--nat64" => {
-                out.nat64 = true;
-                if let Some(v) = inline_val {
-                    out.nat64_prefix = Some(v.to_string());
-                } else if let Some(next) = raw.get(idx + 1) {
-                    if !next.starts_with('-') {
-                        out.nat64_prefix = Some(next.clone());
-                        idx += 1;
-                    }
-                }
-            }
-            "--warp-endpoint" => {
-                out.warp_endpoint = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
-            }
             "--sni" => {
                 out.sni = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
             }
@@ -585,17 +555,13 @@ mod tests {
             "--sni",
             "chatgpt.com",
             "--mtu=1280",
-            "-e",
-            "[2606:4700:103::2]:443",
-            "--insecure",
         ]))
         .unwrap();
         match cmd {
             ParsedCommand::Connect(c) => {
-                assert!(c.h2 && c.h3 && c.insecure);
+                assert!(c.h2 && c.h3);
                 assert_eq!(c.sni.as_deref(), Some("chatgpt.com"));
                 assert_eq!(c.mtu, Some(1280));
-                assert_eq!(c.endpoint.as_deref(), Some("[2606:4700:103::2]:443"));
                 assert_eq!(c.wg_conf.as_deref(), Some("test.conf"));
             }
             _ => panic!("expected Connect"),
@@ -627,6 +593,13 @@ mod tests {
             parse_cli_args_from(&s(&["scan", "--wg"])).unwrap(),
             ParsedCommand::Scan(scan::ScanArgs {
                 proto: scan::ScanProto::Wg,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_cli_args_from(&s(&["scan", "--h3"])).unwrap(),
+            ParsedCommand::Scan(scan::ScanArgs {
+                proto: scan::ScanProto::H3,
                 ..
             })
         ));
@@ -668,31 +641,11 @@ mod tests {
                 ..
             })
         ));
-        assert!(matches!(
-            parse_cli_args_from(&s(&["connect", "--h2", "--nat64", "2", "--wg"])).unwrap(),
-            ParsedCommand::Connect(ConnectArgs {
-                h2: true,
-                nat64: true,
-                wg: true,
-                nat64_prefix: Some(ref p),
-                ..
-            }) if p == "2"
-        ));
-        assert!(matches!(
-            parse_cli_args_from(&s(&["connect", "--h2", "--nat64", "--h3"])).unwrap(),
-            ParsedCommand::Connect(ConnectArgs {
-                h2: true,
-                nat64: true,
-                h3: true,
-                nat64_prefix: None,
-                ..
-            })
-        ));
-        assert!(parse_cli_args_from(&s(&["connect", "--nat64-test"])).is_err());
         assert!(parse_cli_args_from(&s(&["connect"])).is_err());
         assert!(parse_cli_args_from(&s(&["connect", "-4", "-6"])).is_err());
         assert!(parse_cli_args_from(&s(&["connect", "--unknown-flag"])).is_err());
         assert!(parse_cli_args_from(&s(&["connect", "--mtu", "abc"])).is_err());
-        assert!(parse_cli_args_from(&s(&["connect", "-e"])).is_err());
+        assert!(parse_cli_args_from(&s(&["connect", "-e", "1.2.3.4:443"])).is_err());
+        assert!(parse_cli_args_from(&s(&["connect", "--warp-endpoint", "1.2.3.4:443"])).is_err());
     }
 }

@@ -142,7 +142,7 @@ pub fn add_route_row(
         row.PreferredLifetime = u32::MAX;
 
         let err = CreateIpForwardEntry2(&row);
-        if err != 0 {
+        if err != 0 && err != 5010 {
             return Err(format!("CreateIpForwardEntry2 failed: {err}"));
         }
         Ok(row)

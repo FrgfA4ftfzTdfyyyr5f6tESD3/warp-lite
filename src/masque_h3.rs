@@ -121,7 +121,7 @@ async fn flush_quic_udp(
 /// Runs the MASQUE tunnel over QUIC and HTTP/3 directly using raw `quiche` (`sans-io`).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_h3_mode(
-    remote_addr: SocketAddr,
+    candidates: Vec<SocketAddr>,
     server_name: &str,
     authority: &str,
     src_ip: Ipv4Addr,
@@ -129,69 +129,111 @@ pub async fn run_h3_mode(
     tls_material: &tls::TlsMaterial,
     mtu: u16,
     pq_enabled: bool,
-    insecure: bool,
     cover: Option<Arc<crate::dpi_bypass::cover::CoverReplay>>,
 ) -> Result<()> {
-    println!("[CONNECT] Connecting to endpoint {remote_addr} ...");
-
-    let udp = crate::build_connected_udp_socket(remote_addr, UDP_SOCKET_BUFFER_BYTES).await?;
-    let local_addr = udp.local_addr().context("UDP local_addr failed")?;
-    if let Some(ref replay) = cover {
-        crate::dpi_bypass::cover::send_lead_in(&udp, replay, "H3").await?;
-        crate::dpi_bypass::cover::send_quic_v2_probe_with_count(&udp, "H3", replay.options.quic_probes).await;
-    }
-
-    let mut quic_cfg = build_quiche_config(tls_material, mtu, pq_enabled)?;
-    let scid = random_scid();
-    let mut conn = quiche::connect(Some(server_name), &scid, local_addr, remote_addr, &mut quic_cfg)
-        .map_err(|err| anyhow!("quiche::connect failed: {err}"))?;
-
     let mut out_buf = vec![0u8; MAX_UDP_PACKET_SIZE];
     let mut recv_buf = vec![0u8; MAX_UDP_PACKET_SIZE];
     let mut dgram_buf = vec![0u8; MAX_UDP_PACKET_SIZE];
     let mut body_buf = vec![0u8; 4096];
 
-    // 1. Drive QUIC + TLS handshake to completion.
-    flush_quic_udp(&mut conn, &udp, &mut out_buf).await?;
-    while !conn.is_established() {
-        if conn.is_closed() {
-            bail!(
-                "QUIC connection closed during handshake (local={:?}, peer={:?})",
-                conn.local_error(),
-                conn.peer_error()
-            );
+    let total = candidates.len();
+    let mut skipped_ips: Vec<std::net::IpAddr> = Vec::new();
+    let mut established = None;
+    let mut last_err = None;
+
+    for (idx, &cand_ep) in candidates.iter().enumerate() {
+        if skipped_ips.contains(&cand_ep.ip()) {
+            continue;
         }
-        let timeout = conn.timeout().unwrap_or(Duration::from_millis(250));
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                println!("\n[SHUTDOWN] Ctrl+C received during handshake.");
-                return Ok(());
-            }
-            res = udp.recv(&mut recv_buf) => {
-                let n = res.context("QUIC UDP recv during handshake failed")?;
-                let recv_info = quiche::RecvInfo { from: remote_addr, to: local_addr };
-                match conn.recv(&mut recv_buf[..n], recv_info) {
-                    Ok(_) | Err(quiche::Error::Done) => {}
-                    Err(err) => bail!("quiche recv during handshake failed: {err}"),
-                }
-            }
-            _ = tokio::time::sleep(timeout) => {
-                conn.on_timeout();
-            }
+        println!("[CONNECT] Connecting to endpoint {}/{} {cand_ep} ...", idx + 1, total);
+
+        let udp = crate::build_connected_udp_socket(cand_ep, UDP_SOCKET_BUFFER_BYTES).await?;
+        let local_addr = udp.local_addr().context("UDP local_addr failed")?;
+        if let Some(ref replay) = cover {
+            crate::dpi_bypass::cover::send_lead_in(&udp, replay, "H3").await?;
+            crate::dpi_bypass::cover::send_quic_v2_probe_with_count(&udp, "H3", replay.options.quic_probes).await;
         }
+
+        let mut quic_cfg = build_quiche_config(tls_material, mtu, pq_enabled)?;
+        let scid = random_scid();
+        let mut conn = quiche::connect(Some(server_name), &scid, local_addr, cand_ep, &mut quic_cfg)
+            .map_err(|err| anyhow!("quiche::connect failed: {err}"))?;
+
+        // 1. Drive QUIC + TLS handshake to completion (5s timeout per candidate).
         flush_quic_udp(&mut conn, &udp, &mut out_buf).await?;
+        let hs_res: Result<()> = tokio::time::timeout(Duration::from_secs(5), async {
+            while !conn.is_established() {
+                if conn.is_closed() {
+                    bail!(
+                        "QUIC connection closed during handshake (local={:?}, peer={:?})",
+                        conn.local_error(),
+                        conn.peer_error()
+                    );
+                }
+                let timeout = conn.timeout().unwrap_or(Duration::from_millis(250));
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        bail!("Ctrl+C received during handshake");
+                    }
+                    res = udp.recv(&mut recv_buf) => {
+                        let n = res.context("QUIC UDP recv during handshake failed")?;
+                        let recv_info = quiche::RecvInfo { from: cand_ep, to: local_addr };
+                        match conn.recv(&mut recv_buf[..n], recv_info) {
+                            Ok(_) | Err(quiche::Error::Done) => {}
+                            Err(err) => bail!("quiche recv during handshake failed: {err}"),
+                        }
+                    }
+                    _ = tokio::time::sleep(timeout) => {
+                        conn.on_timeout();
+                    }
+                }
+                flush_quic_udp(&mut conn, &udp, &mut out_buf).await?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("QUIC handshake timed out after 5s")));
+
+        match hs_res {
+            Ok(()) => {
+                established = Some((cand_ep, local_addr, udp, conn));
+                break;
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if msg.contains("Ctrl+C") {
+                    println!("\n[SHUTDOWN] Ctrl+C received during handshake.");
+                    return Ok(());
+                }
+                if msg.contains("error_code: 296") {
+                    eprintln!(
+                        "[H3] Candidate {}/{} ({}) rejected TLS (error_code: 296); skipping remaining ports on {}",
+                        idx + 1,
+                        total,
+                        cand_ep,
+                        cand_ep.ip()
+                    );
+                    if !skipped_ips.contains(&cand_ep.ip()) {
+                        skipped_ips.push(cand_ep.ip());
+                    }
+                } else {
+                    eprintln!(
+                        "[H3] Candidate {}/{} ({}) failed ({}); trying next ...",
+                        idx + 1,
+                        total,
+                        cand_ep,
+                        msg
+                    );
+                }
+                last_err = Some(err);
+            }
+        }
     }
 
-    if !insecure {
-        let peer_cert = conn
-            .peer_cert()
-            .context("H3 endpoint did not present a TLS certificate")?;
-        let expected_spki = crate::read_first_pem_der(std::path::Path::new("endpoint_pub_key.pem"))
-            .unwrap_or_else(|_| tls_material.endpoint_pub_key_spki_der.clone());
-        if !tls::verify_endpoint_key(peer_cert, &expected_spki) {
-            bail!("H3 endpoint SPKI public key mismatch (pass --insecure to skip pinning)");
-        }
-    }
+    let (remote_addr, local_addr, udp, mut conn) = match established {
+        Some(v) => v,
+        None => return Err(last_err.unwrap_or_else(|| anyhow!("all H3 candidates failed handshake"))),
+    };
 
     println!("Connected via raw quiche with mTLS!");
 
@@ -393,7 +435,7 @@ pub async fn run_h3_mode(
 }
 
 /// Forwards outbound IP packets from the TUN device to the QUIC datagram channel.
-async fn run_h3_tx(
+pub(crate) async fn run_h3_tx(
     tun: Arc<tun_rs::AsyncDevice>,
     dgram_send: mpsc::Sender<Vec<u8>>,
     flow_id: u64,
