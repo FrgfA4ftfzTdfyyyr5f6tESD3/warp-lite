@@ -77,6 +77,8 @@ pub struct UiSettings {
     pub sni: Option<String>,
     pub mtu: Option<u16>,
     pub cover_file: Option<String>,
+    pub ws_domains: Option<String>,
+    pub scan_limit: usize,
 }
 
 impl Default for UiSettings {
@@ -89,6 +91,8 @@ impl Default for UiSettings {
             sni: None,
             mtu: None,
             cover_file: None,
+            ws_domains: None,
+            scan_limit: 60,
         }
     }
 }
@@ -102,6 +106,9 @@ impl UiSettings {
         args.sni = self.sni.clone();
         args.mtu = self.mtu;
         args.cover_file = self.cover_file.clone();
+        if args.ws {
+            args.ws_domains = self.ws_domains.clone();
+        }
     }
 }
 
@@ -161,6 +168,24 @@ fn pause_enter() {
     let _ = prompt("\nPress Enter to return to menu...");
 }
 
+fn prompt_ip_stack(default_pref: &IpStackPref) -> Result<IpStackPref> {
+    let def_hint = match default_pref {
+        IpStackPref::Auto => "auto",
+        IpStackPref::Ipv4 => "4",
+        IpStackPref::Ipv6 => "6",
+    };
+    let ans = prompt(&format!(
+        "  IP Stack [-4 IPv4 | -6 IPv6 | auto] (Enter={def_hint}): "
+    ))?;
+    Ok(match ans.trim().to_ascii_lowercase().as_str() {
+        "4" | "-4" | "ipv4" => IpStackPref::Ipv4,
+        "6" | "-6" | "ipv6" => IpStackPref::Ipv6,
+        "auto" | "a" => IpStackPref::Auto,
+        "" => default_pref.clone(),
+        _ => default_pref.clone(),
+    })
+}
+
 fn print_banner(config_path: &str, settings: &UiSettings) {
     let st = probe_workspace_status(config_path);
     let badge = |ok: bool, yes: &str, no: &str| -> String {
@@ -178,17 +203,17 @@ fn print_banner(config_path: &str, settings: &UiSettings) {
     };
 
     println!(
-        "{C_CYAN}{C_BOLD}╭──────────────────────────────────────────────────────────────╮{C_RESET}"
+        "{C_CYAN}{C_BOLD}╭──────────────────────────────────────────────────────────────────────────╮{C_RESET}"
     );
     println!(
-        "{C_CYAN}{C_BOLD}│{C_RESET}  {C_BOLD}warp-lite v{}{C_RESET}  {C_DIM}•  Interactive Terminal{C_RESET}                     {C_CYAN}{C_BOLD}│{C_RESET}",
+        "{C_CYAN}{C_BOLD}│{C_RESET}  {C_BOLD}warp-lite v{}{C_RESET}  {C_DIM}•  Interactive Terminal Menu{C_RESET}                              {C_CYAN}{C_BOLD}│{C_RESET}",
         env!("CARGO_PKG_VERSION")
     );
     println!(
-        "{C_CYAN}{C_BOLD}╰──────────────────────────────────────────────────────────────╯{C_RESET}"
+        "{C_CYAN}{C_BOLD}╰──────────────────────────────────────────────────────────────────────────╯{C_RESET}"
     );
     println!(
-        "  WARP: {}  │  Endpoints: {}  │  WS: {}  │  Proton: {}  │  TURN: {}",
+        "  WARP: {} │ Endpoints: {} │ WS: {} │ Proton: {} │ TURN: {}",
         badge(st.warp_ready, "Ready", "Unregistered"),
         badge(ep_ok, &ep_text, &ep_text),
         badge(st.ws_saved, "Saved", "None"),
@@ -196,35 +221,46 @@ fn print_banner(config_path: &str, settings: &UiSettings) {
         badge(st.turn_saved, "Saved", "None"),
     );
     println!(
-        "  {C_DIM}Stack: {}  •  Logs: {}  •  MTU: {}  •  PQ: {}{C_RESET}\n",
+        "  {C_DIM}Defaults: Stack={} • MTU={} • PQ={} • H2-Verify={} • Logs={}{C_RESET}\n",
         settings.ip_stack.label(),
-        if settings.verbose_logs { "Verbose (Dev)" } else { "Clean" },
-        settings.mtu.map(|m| m.to_string()).unwrap_or_else(|| "1280".into()),
+        settings
+            .mtu
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| "1280".into()),
         if settings.no_pq { "OFF" } else { "ON" },
+        if settings.h2_verify { "ON" } else { "OFF" },
+        if settings.verbose_logs { "Full" } else { "Clean" },
     );
 }
 
-fn print_connect_box(mode_label: &str, settings: &UiSettings) {
+fn print_connect_box(mode_label: &str, stack: &IpStackPref) {
     println!(
-        "\n{C_GREEN}{C_BOLD}╭──────────────────────────────────────────────────────────────╮{C_RESET}"
+        "\n{C_GREEN}{C_BOLD}╭──────────────────────────────────────────────────────────────────────────╮{C_RESET}"
     );
-    println!(
-        "{C_GREEN}{C_BOLD}│{C_RESET}  {C_GREEN}●{C_RESET} {C_BOLD}Starting:{C_RESET} {mode_label}"
-    );
+    println!("{C_GREEN}{C_BOLD}│{C_RESET}  {C_GREEN}●{C_RESET} {C_BOLD}Starting:{C_RESET} {mode_label}");
     println!(
         "{C_GREEN}{C_BOLD}│{C_RESET}  {C_DIM}Stack: {}  •  Press Ctrl+C to disconnect & clean up{C_RESET}",
-        settings.ip_stack.label()
+        stack.label()
     );
     println!(
-        "{C_GREEN}{C_BOLD}╰──────────────────────────────────────────────────────────────╯{C_RESET}\n"
+        "{C_GREEN}{C_BOLD}╰──────────────────────────────────────────────────────────────────────────╯{C_RESET}\n"
     );
 }
 
-async fn launch_connect(mode_label: &str, mut args: ConnectArgs, settings: &UiSettings) {
-    settings.apply_to(&mut args);
-    set_clean_mode(!settings.verbose_logs);
-    if !settings.verbose_logs {
-        print_connect_box(mode_label, settings);
+async fn launch_connect(
+    mode_label: &str,
+    mut args: ConnectArgs,
+    settings: &UiSettings,
+    override_stack: Option<IpStackPref>,
+) {
+    let mut effective = settings.clone();
+    if let Some(st) = override_stack {
+        effective.ip_stack = st;
+    }
+    effective.apply_to(&mut args);
+    set_clean_mode(!effective.verbose_logs);
+    if !effective.verbose_logs {
+        print_connect_box(mode_label, &effective.ip_stack);
     }
     let res = crate::run_connect(args).await;
     set_clean_mode(false);
@@ -235,8 +271,13 @@ async fn launch_connect(mode_label: &str, mut args: ConnectArgs, settings: &UiSe
             #[cfg(windows)]
             {
                 let msg = format!("{e:#}");
-                if msg.contains("Access is denied") || msg.contains("os error 5") || msg.contains("TUN") {
-                    eprintln!("{C_YELLOW}Tip: Run warp-lite as Administrator for TUN & routing.{C_RESET}");
+                if msg.contains("Access is denied")
+                    || msg.contains("os error 5")
+                    || msg.contains("TUN")
+                {
+                    eprintln!(
+                        "{C_YELLOW}Tip: Run warp-lite as Administrator for TUN & routing.{C_RESET}"
+                    );
                 }
             }
         }
@@ -244,7 +285,7 @@ async fn launch_connect(mode_label: &str, mut args: ConnectArgs, settings: &UiSe
     pause_enter();
 }
 
-/// Runs the Clean End-User Interactive Terminal Menu (`warp-lite` with no args or `warp-lite menu`).
+/// Runs the Interactive Terminal Menu (`warp-lite` with no args or `warp-lite menu`).
 pub async fn run_interactive_menu(config_path: &str) -> Result<()> {
     enable_ansi_colors();
     let mut settings = UiSettings::default();
@@ -253,260 +294,427 @@ pub async fn run_interactive_menu(config_path: &str) -> Result<()> {
         clear_screen();
         print_banner(config_path, &settings);
 
-        println!("  {C_BOLD}{C_BLUE}[Connect]{C_RESET}");
-        println!("   {C_BOLD}1){C_RESET} WARP HTTP/2              {C_DIM}(--h2){C_RESET}");
-        println!("   {C_BOLD}2){C_RESET} WARP H2 + Worker WS      {C_DIM}(--h2 --ws & country ProxyIP){C_RESET}");
-        println!("   {C_BOLD}3){C_RESET} WARP HTTP/3 (QUIC)       {C_DIM}(--h3){C_RESET}");
-        println!("   {C_BOLD}4){C_RESET} WARP WireGuard (0xC0)    {C_DIM}(--wg){C_RESET}");
-        println!("   {C_BOLD}5){C_RESET} Proton / 3-Tunnel / TURN {C_DIM}(--proton / --roam / --turn){C_RESET}");
+        println!("  {C_BOLD}{C_BLUE}[WARP Connect]{C_RESET}");
+        println!("   {C_BOLD} 1){C_RESET} WARP HTTP/2             {C_DIM}(--h2)           HTTP/2 over TCP + BoringSSL to WARP{C_RESET}");
+        println!("   {C_BOLD} 2){C_RESET} WARP H2 + Worker WS     {C_DIM}(--h2 --ws)      Route matching domains via Worker WebSocket{C_RESET}");
+        println!("   {C_BOLD} 3){C_RESET} WARP HTTP/3             {C_DIM}(--h3)           MASQUE HTTP/3 (QUIC) to WARP{C_RESET}");
+        println!("   {C_BOLD} 4){C_RESET} WARP WireGuard 0xC0     {C_DIM}(--wg)           WireGuard with WARP 0xC0 obfuscated framing{C_RESET}");
+        println!("   {C_BOLD} 5){C_RESET} WARP WireGuard Legacy   {C_DIM}(--wg-legacy)    Standard WireGuard framing (0x01..0x04){C_RESET}");
+        println!("   {C_BOLD} 6){C_RESET} Custom WireGuard .conf  {C_DIM}(--wg-conf)      WireGuard with a standard .conf file{C_RESET}");
         println!();
-        println!("  {C_BOLD}{C_BLUE}[Tools & Settings]{C_RESET}");
-        println!("   {C_BOLD}6){C_RESET} Scan Endpoints           {C_DIM}(scan --all / --h2 / --h3 / --wg){C_RESET}");
-        println!("   {C_BOLD}7){C_RESET} Accounts & Advanced      {C_DIM}(register, proton, IP stack, SNI, verbose){C_RESET}");
-        println!("   {C_BOLD}0){C_RESET} Exit");
+        println!("  {C_BOLD}{C_BLUE}[Proton / Chained / TURN]{C_RESET}");
+        println!("   {C_BOLD} 7){C_RESET} Proton Direct           {C_DIM}(--proton)       Direct Proton VPN WireGuard session{C_RESET}");
+        println!("   {C_BOLD} 8){C_RESET} 2-Tunnel Permanent      {C_DIM}(--h2 --proton)  Permanent chained mode (H2 -> Proton){C_RESET}");
+        println!("   {C_BOLD} 9){C_RESET} 2-Tunnel Roam           {C_DIM}(--h2 --roam)    Chained mode with migration/roaming (H2 -> Proton){C_RESET}");
+        println!("   {C_BOLD}10){C_RESET} 3-Tunnel H3 Roam        {C_DIM}(--roam --h3)    3-Tunnel roaming (H2 -> Proton -> WARP H3){C_RESET}");
+        println!("   {C_BOLD}11){C_RESET} 3-Tunnel WG Roam        {C_DIM}(--roam --wg)    3-Tunnel roaming (H2 -> Proton -> WARP WG 0xC0){C_RESET}");
+        println!("   {C_BOLD}12){C_RESET} Proton over TURN        {C_DIM}(--proton --turn)Relay Proton WireGuard via TURN{C_RESET}");
+        println!("   {C_BOLD}13){C_RESET} Custom .conf over TURN  {C_DIM}(--wg-conf --turn)Relay standard .conf WireGuard via TURN{C_RESET}");
+        println!();
+        println!("  {C_BOLD}{C_BLUE}[Tools & Management]{C_RESET}");
+        println!("   {C_BOLD}14){C_RESET} Scan Endpoints          {C_DIM}(scan)           Scan Cloudflare Anycast endpoints (--all/--h2/--h3/--wg){C_RESET}");
+        println!("   {C_BOLD}15){C_RESET} Accounts & Setup        {C_DIM}(setup)          WARP, Proton, TURN, WS & Connection Settings{C_RESET}");
+        println!("   {C_BOLD} 0){C_RESET} Exit");
         println!();
 
-        let choice = prompt("Select an option [0-7]: ")?;
+        let choice = prompt("Select an option [0-15]: ")?;
         match choice.as_str() {
             "0" | "q" | "exit" => return Ok(()),
             "1" => {
+                let stack = prompt_ip_stack(&settings.ip_stack)?;
                 let mut args = ConnectArgs::default();
                 args.h2 = true;
-                launch_connect("WARP HTTP/2 (--h2)", args, &settings).await;
+                launch_connect("WARP HTTP/2 (--h2)", args, &settings, Some(stack)).await;
             }
-            "2" => handle_ws_menu(&settings).await?,
+            "2" => handle_ws_connect_wizard(&settings).await?,
             "3" => {
+                let stack = prompt_ip_stack(&settings.ip_stack)?;
                 let mut args = ConnectArgs::default();
                 args.h3 = true;
-                launch_connect("WARP HTTP/3 (--h3)", args, &settings).await;
+                launch_connect("WARP HTTP/3 (--h3)", args, &settings, Some(stack)).await;
             }
             "4" => {
+                let stack = prompt_ip_stack(&settings.ip_stack)?;
                 let mut args = ConnectArgs::default();
                 args.wg = true;
-                launch_connect("WARP WireGuard 0xC0 (--wg)", args, &settings).await;
+                launch_connect("WARP WireGuard 0xC0 (--wg)", args, &settings, Some(stack)).await;
             }
-            "5" => handle_proton_turn_menu(&settings).await?,
-            "6" => handle_scan_menu(config_path).await?,
-            "7" => handle_settings_menu(config_path, &mut settings).await?,
+            "5" => {
+                let stack = prompt_ip_stack(&settings.ip_stack)?;
+                let mut args = ConnectArgs::default();
+                args.wg_legacy = true;
+                launch_connect(
+                    "WARP WireGuard Legacy (--wg-legacy)",
+                    args,
+                    &settings,
+                    Some(stack),
+                )
+                .await;
+            }
+            "6" => {
+                let path = prompt("  WireGuard .conf path (--wg-conf): ")?;
+                if !path.is_empty() {
+                    let stack = prompt_ip_stack(&settings.ip_stack)?;
+                    let mut args = ConnectArgs::default();
+                    args.wg_conf = Some(path.clone());
+                    launch_connect(
+                        &format!("Custom WireGuard ({path})"),
+                        args,
+                        &settings,
+                        Some(stack),
+                    )
+                    .await;
+                }
+            }
+            "7" | "8" | "9" | "10" | "11" => {
+                let stack = prompt_ip_stack(&settings.ip_stack)?;
+                let cc = prompt("  Proton country code (--proton [CC], Enter=saved/random): ")?;
+                let mut args = ConnectArgs::default();
+                args.proton = true;
+                if !cc.is_empty() {
+                    args.proton_country = Some(cc);
+                }
+                let label = match choice.as_str() {
+                    "7" => "Proton Direct (--proton)",
+                    "8" => {
+                        args.h2 = true;
+                        "2-Tunnel Permanent (H2 -> Proton)"
+                    }
+                    "9" => {
+                        args.h2 = true;
+                        args.roam = true;
+                        "2-Tunnel Roam (H2 -> Proton)"
+                    }
+                    "10" => {
+                        args.h2 = true;
+                        args.roam = true;
+                        args.h3 = true;
+                        "3-Tunnel H3 Roam (H2 -> Proton -> H3)"
+                    }
+                    _ => {
+                        args.h2 = true;
+                        args.roam = true;
+                        args.wg = true;
+                        "3-Tunnel WG Roam (H2 -> Proton -> WG)"
+                    }
+                };
+                launch_connect(label, args, &settings, Some(stack)).await;
+            }
+            "12" => handle_turn_connect_wizard(&settings, false).await?,
+            "13" => handle_turn_connect_wizard(&settings, true).await?,
+            "14" => handle_scan_menu(config_path, &mut settings).await?,
+            "15" => handle_accounts_and_setup_menu(config_path, &mut settings).await?,
             _ => {}
         }
     }
 }
 
-async fn handle_ws_menu(settings: &UiSettings) -> Result<()> {
-    clear_screen();
-    println!("{C_CYAN}{C_BOLD}── WARP H2 + Worker WebSocket (--ws) ──{C_RESET}\n");
-    let has_saved = Path::new(ws_worker::WS_CONFIG_PATH).exists();
-    println!(
-        "  Saved config ({}): {}\n",
-        ws_worker::WS_CONFIG_PATH,
-        if has_saved { format!("{C_GREEN}Found{C_RESET}") } else { format!("{C_YELLOW}Not saved yet{C_RESET}") }
-    );
-    println!("   1) Connect with Default Cloudflare Resolver");
-    println!("   2) Connect with Country ProxyIP (--ws-country)");
-    println!("   3) Set / Update Worker URI (vless:// or trojan://)");
-    println!("   4) Sync Domain List from doctor-dns (--ws-sync)");
-    println!("   0) Back\n");
+async fn handle_ws_connect_wizard(settings: &UiSettings) -> Result<()> {
+    let ws_path = Path::new(ws_worker::WS_CONFIG_PATH);
+    let mut uri_override = None;
+    if !ws_path.exists() {
+        println!(
+            "\n  {C_YELLOW}No saved {} found.{C_RESET}",
+            ws_worker::WS_CONFIG_PATH
+        );
+        let uri = prompt("  Enter Worker URI (vless:// or trojan://): ")?;
+        if uri.is_empty() {
+            return Ok(());
+        }
+        uri_override = Some(uri);
+    }
 
-    let choice = prompt("Select [0-4]: ")?;
-    match choice.as_str() {
-        "1" => {
-            let mut args = ConnectArgs::default();
-            args.h2 = true;
-            args.ws = true;
-            if !has_saved {
-                let uri = prompt("Paste vless:// or trojan:// URI: ")?;
-                if uri.is_empty() {
-                    return Ok(());
-                }
-                args.ws_uri = Some(uri);
-            }
-            launch_connect("WARP H2 + Worker WS (Default CF)", args, settings).await;
+    let stack = prompt_ip_stack(&settings.ip_stack)?;
+    let cc = prompt("  Country ProxyIP (--ws-country <CODE|list>, Enter=default): ")?;
+    if cc.eq_ignore_ascii_case("list") {
+        ws_worker::print_ws_countries();
+        let cc2 = prompt("  Country ProxyIP (--ws-country <CODE>, Enter=default): ")?;
+        let mut args = ConnectArgs::default();
+        args.h2 = true;
+        args.ws = true;
+        args.ws_uri = uri_override;
+        if !cc2.is_empty() {
+            args.ws_country = Some(cc2);
+        }
+        launch_connect("WARP H2 + Worker WS (--ws)", args, settings, Some(stack)).await;
+        return Ok(());
+    }
+
+    let mut args = ConnectArgs::default();
+    args.h2 = true;
+    args.ws = true;
+    args.ws_uri = uri_override;
+    if !cc.is_empty() {
+        args.ws_country = Some(cc.clone());
+    }
+    let label = if cc.is_empty() {
+        "WARP H2 + Worker WS (Default Resolver)".to_string()
+    } else {
+        format!("WARP H2 + Worker WS (--ws-country {cc})")
+    };
+    launch_connect(&label, args, settings, Some(stack)).await;
+    Ok(())
+}
+
+async fn handle_turn_connect_wizard(settings: &UiSettings, custom_conf: bool) -> Result<()> {
+    let mut args = ConnectArgs::default();
+    args.turn = true;
+
+    let target_label = if custom_conf {
+        let path = prompt("  WireGuard .conf path (--wg-conf): ")?;
+        if path.is_empty() {
+            return Ok(());
+        }
+        args.wg_conf = Some(path.clone());
+        format!("Custom .conf ({path}) over TURN")
+    } else {
+        let cc = prompt("  Proton country code (--proton [CC], Enter=saved/random): ")?;
+        args.proton = true;
+        if !cc.is_empty() {
+            args.proton_country = Some(cc.clone());
+        }
+        if cc.is_empty() {
+            "Proton over TURN".to_string()
+        } else {
+            format!("Proton ({cc}) over TURN")
+        }
+    };
+
+    if !Path::new(turn::TURN_CONFIG_PATH).exists() {
+        println!(
+            "\n  {C_YELLOW}No saved {} found — configure TURN credentials:{C_RESET}",
+            turn::TURN_CONFIG_PATH
+        );
+        if !prompt_and_save_turn_config(false)? {
+            return Ok(());
+        }
+    }
+
+    println!("\n  {C_BOLD}TURN Transport (--turn-proto / --turn-port):{C_RESET}");
+    println!("   1) Quick TLS  :443   (low ping, IPv6 preferred)");
+    println!("   2) Quick TCP  :3478  (0% loss, IPv6 preferred)");
+    println!("   3) Quick UDP  :443   (high throughput, IPv4 preferred)");
+    println!("   4) Quick UDP  :3478  (high throughput, IPv4 preferred)");
+    println!("   5) Custom (--turn-server / --turn-proto / --turn-port / --turn-sni)");
+    println!("   6) Use saved turn.json defaults");
+    let t_choice = prompt("  Select TURN transport [1-6] (Enter=1): ")?;
+    match t_choice.as_str() {
+        "" | "1" => {
+            args.turn_proto = Some(turn::TurnProto::Tls);
+            args.turn_port = Some(443);
         }
         "2" => {
-            println!();
-            ws_worker::print_ws_countries();
-            println!();
-            let cc = prompt("Enter country code (e.g. us, nl, gb, de, fr): ")?;
-            if cc.is_empty() {
-                return Ok(());
-            }
-            if ws_worker::ws_country_proxyip(&cc).is_none() {
-                println!("{C_RED}Unknown country code '{cc}'.{C_RESET}");
-                pause_enter();
-                return Ok(());
-            }
-            let mut args = ConnectArgs::default();
-            args.h2 = true;
-            args.ws = true;
-            args.ws_country = Some(cc.clone());
-            if !has_saved {
-                let uri = prompt("Paste vless:// or trojan:// URI: ")?;
-                if uri.is_empty() {
-                    return Ok(());
-                }
-                args.ws_uri = Some(uri);
-            }
-            let label = format!("WARP H2 + Worker WS (Country: {})", cc.to_ascii_uppercase());
-            launch_connect(&label, args, settings).await;
+            args.turn_proto = Some(turn::TurnProto::Tcp);
+            args.turn_port = Some(3478);
         }
         "3" => {
-            let uri = prompt("Paste new vless:// or trojan:// URI: ")?;
-            if !uri.is_empty() {
-                match ws_worker::VlessWsConfig::parse(&uri)
-                    .and_then(|_| ws_worker::save_ws_uri(Path::new(ws_worker::WS_CONFIG_PATH), &uri))
-                {
-                    Ok(()) => println!("{C_GREEN}✓ Saved to {}.{}", ws_worker::WS_CONFIG_PATH, C_RESET),
-                    Err(e) => println!("{C_RED}✗ Invalid URI:{C_RESET} {e:#}"),
-                }
-                pause_enter();
-            }
+            args.turn_proto = Some(turn::TurnProto::Udp);
+            args.turn_port = Some(443);
         }
         "4" => {
-            println!("\n{C_CYAN}Syncing ws_domains.txt from doctor-dns...{C_RESET}");
-            match ws_worker::DomainMatcher::load_or_sync_default(
-                Path::new(ws_worker::DEFAULT_WS_DOMAINS_PATH),
-                true,
-            )
-            .await
-            {
-                Ok(_) => println!("{C_GREEN}✓ Domain list synced.{C_RESET}"),
-                Err(e) => println!("{C_RED}✗ Sync failed:{C_RESET} {e:#}"),
+            args.turn_proto = Some(turn::TurnProto::Udp);
+            args.turn_port = Some(3478);
+        }
+        "5" => {
+            let srv = prompt("  --turn-server (Enter=keep saved): ")?;
+            if !srv.is_empty() {
+                args.turn_server = Some(srv);
             }
-            pause_enter();
+            let proto = prompt(
+                "  --turn-proto [udp|udp4|udp6|tcp|tcp4|tcp6|tls|tls4|tls6] (Enter=saved): ",
+            )?;
+            if !proto.is_empty() {
+                args.turn_proto = Some(turn::TurnProto::parse(&proto)?);
+            }
+            let port_s = prompt("  --turn-port (Enter=auto): ")?;
+            if !port_s.is_empty() {
+                let p: u16 = port_s.parse()?;
+                args.turn_port = Some(p);
+            }
+            let sni = prompt("  --turn-sni (Enter=default): ")?;
+            if !sni.is_empty() {
+                args.turn_sni = Some(sni);
+            }
         }
         _ => {}
     }
+
+    launch_connect(&target_label, args, settings, None).await;
     Ok(())
 }
 
-async fn handle_proton_turn_menu(settings: &UiSettings) -> Result<()> {
-    clear_screen();
-    println!("{C_CYAN}{C_BOLD}── Proton VPN / 3-Tunnel Roam / TURN ──{C_RESET}\n");
-    println!("   1) Proton Direct                  (--proton [CC])");
-    println!("   2) 2-Tunnel Permanent (H2->Proton)(--h2 --proton [CC])");
-    println!("   3) 2-Tunnel Roam (H2->Proton->UDP)(--h2 --roam --proton [CC])");
-    println!("   4) 3-Tunnel WARP H3 Roam          (--h2 --roam --proton [CC] --h3)");
-    println!("   5) 3-Tunnel WARP WG Roam          (--h2 --roam --proton [CC] --wg)");
-    println!("   6) WireGuard over TURN            (--proton [CC] --turn)");
-    println!("   0) Back\n");
-
-    let choice = prompt("Select [0-6]: ")?;
-    if choice == "0" || choice.is_empty() {
-        return Ok(());
-    }
-    let cc = prompt("Proton country code (leave empty for active/random): ")?;
-    let cc_opt = if cc.is_empty() { None } else { Some(cc) };
-
-    let mut args = ConnectArgs::default();
-    args.proton = true;
-    args.proton_country = cc_opt;
-
-    let label = match choice.as_str() {
-        "1" => "Proton Direct",
-        "2" => {
-            args.h2 = true;
-            "2-Tunnel Permanent (H2 -> Proton)"
-        }
-        "3" => {
-            args.h2 = true;
-            args.roam = true;
-            "2-Tunnel Roam (H2 -> Proton -> Direct)"
-        }
-        "4" => {
-            args.h2 = true;
-            args.roam = true;
-            args.h3 = true;
-            "3-Tunnel WARP H3 Migration"
-        }
-        "5" => {
-            args.h2 = true;
-            args.roam = true;
-            args.wg = true;
-            "3-Tunnel WARP WG Roam"
-        }
-        "6" => {
-            args.turn = true;
-            if !Path::new(turn::TURN_CONFIG_PATH).exists() {
-                let srv = prompt("TURN server (e.g. turn.cloudflare.com:443): ")?;
-                if srv.is_empty() {
-                    return Ok(());
-                }
-                let proto = prompt("TURN proto [udp|tcp|tls|tls6] (default tls): ")?;
-                let user = prompt("TURN username: ")?;
-                let pass = prompt("TURN password: ")?;
-                args.turn_server = Some(srv);
-                args.turn_proto = Some(crate::turn::TurnProto::parse(
-                    if proto.is_empty() { "tls" } else { &proto },
-                )?);
-                args.turn_user = Some(user);
-                args.turn_pass = Some(pass);
-                args.turn_save = true;
-            }
-            "WireGuard over TURN"
-        }
-        _ => return Ok(()),
-    };
-
-    launch_connect(label, args, settings).await;
-    Ok(())
-}
-
-async fn handle_scan_menu(config_path: &str) -> Result<()> {
-    clear_screen();
-    println!("{C_CYAN}{C_BOLD}── Scan Cloudflare Endpoints ──{C_RESET}\n");
-    println!("   1) Scan All (H2 + H3 + WG)");
-    println!("   2) Scan H2/TLS only");
-    println!("   3) Scan QUIC/H3 only (via in-RAM H2 tunnel)");
-    println!("   4) Scan WireGuard 0xC0 only");
-    println!("   0) Back\n");
-
-    let choice = prompt("Select [0-4]: ")?;
-    let proto = match choice.as_str() {
-        "1" => scan::ScanProto::All,
-        "2" => scan::ScanProto::H2,
-        "3" => scan::ScanProto::H3,
-        "4" => scan::ScanProto::Wg,
-        _ => return Ok(()),
-    };
-    let lim_str = prompt("Limit per protocol (default 60): ")?;
-    let limit = if lim_str.is_empty() {
-        None
+fn prompt_and_save_turn_config(allow_keep_existing: bool) -> Result<bool> {
+    let existing = if allow_keep_existing {
+        turn::TurnConfig::load_from_file(Path::new(turn::TURN_CONFIG_PATH)).ok()
     } else {
-        Some(lim_str.parse::<usize>().unwrap_or(60))
+        None
     };
 
-    let sargs = scan::ScanArgs {
-        proto,
-        limit,
-        ..Default::default()
+    let def_srv = existing
+        .as_ref()
+        .map(|c| c.server.as_str())
+        .unwrap_or("turn.cloudflare.com:443");
+    let server = prompt(&format!("  TURN server [HOST:PORT] (Enter={def_srv}): "))?;
+    let server = if server.is_empty() {
+        def_srv.to_string()
+    } else {
+        server
     };
-    println!();
-    if let Err(e) = scan::run_scan(config_path, sargs).await {
-        eprintln!("\n{C_RED}✗ Scan error:{C_RESET} {e:#}");
+
+    let def_proto = existing
+        .as_ref()
+        .map(|c| c.proto.label())
+        .unwrap_or("tls");
+    let proto_in = prompt(&format!(
+        "  --turn-proto [udp|udp4|udp6|tcp|tcp4|tcp6|tls|tls4|tls6] (Enter={def_proto}): "
+    ))?;
+    let proto = if proto_in.is_empty() {
+        turn::TurnProto::parse(def_proto)?
+    } else {
+        turn::TurnProto::parse(&proto_in)?
+    };
+
+    let user = prompt("  --turn-user (Enter=keep/empty): ")?;
+    let username = if user.is_empty() {
+        existing.as_ref().map(|c| c.username.clone()).unwrap_or_default()
+    } else {
+        user
+    };
+    let pass = prompt("  --turn-pass (Enter=keep/empty): ")?;
+    let password = if pass.is_empty() {
+        existing.as_ref().map(|c| c.password.clone()).unwrap_or_default()
+    } else {
+        pass
+    };
+    if username.is_empty() || password.is_empty() {
+        println!("  {C_YELLOW}TURN username and password are required to save turn.json.{C_RESET}");
+        return Ok(false);
     }
-    pause_enter();
-    Ok(())
+
+    let realm_in = prompt("  --turn-realm (optional, Enter=none): ")?;
+    let realm = if realm_in.is_empty() {
+        existing.as_ref().and_then(|c| c.realm.clone())
+    } else {
+        Some(realm_in)
+    };
+    let sni_in = prompt("  --turn-sni (optional, Enter=default): ")?;
+    let sni = if sni_in.is_empty() {
+        existing.as_ref().and_then(|c| c.sni.clone())
+    } else {
+        Some(sni_in)
+    };
+
+    let cfg = turn::TurnConfig {
+        server,
+        sni,
+        username,
+        password,
+        realm,
+        proto,
+    };
+    cfg.save(Path::new(turn::TURN_CONFIG_PATH))?;
+    println!(
+        "  {C_GREEN}✓ Saved TURN configuration to {}.{C_RESET}",
+        turn::TURN_CONFIG_PATH
+    );
+    Ok(true)
 }
 
-async fn handle_settings_menu(config_path: &str, settings: &mut UiSettings) -> Result<()> {
+async fn handle_scan_menu(config_path: &str, settings: &mut UiSettings) -> Result<()> {
     loop {
         clear_screen();
-        println!("{C_CYAN}{C_BOLD}── Accounts & Advanced Settings ──{C_RESET}\n");
-        println!("   1) WARP Register (--force)       2) WARP Refresh / Rotate Keys");
-        println!("   3) Proton Login                  4) Proton Sync Servers");
-        println!("   5) Proton Select Country         6) Proton Logout");
-        println!("   7) IP Stack: {:<18}  8) H2 Verify: {}",
+        println!("{C_CYAN}{C_BOLD}── Scan Cloudflare Anycast Endpoints (scan) ──{C_RESET}\n");
+        println!("  Current candidate limit (--limit): {}\n", settings.scan_limit);
+        println!("   1) Scan All Protocols       (scan --all --limit {})", settings.scan_limit);
+        println!("   2) Scan H2/TLS Only         (scan --h2  --limit {})", settings.scan_limit);
+        println!("   3) Scan QUIC/H3 Only        (scan --h3  --limit {}: via in-RAM H2 tunnel)", settings.scan_limit);
+        println!("   4) Scan WireGuard 0xC0 Only (scan --wg  --limit {})", settings.scan_limit);
+        println!("   5) Set Candidate Limit      (--limit <N>)");
+        println!("   0) Back\n");
+
+        let choice = prompt("Select [0-5]: ")?;
+        if choice == "0" || choice.is_empty() {
+            return Ok(());
+        }
+        if choice == "5" {
+            let lim = prompt("  Enter candidate limit per protocol (e.g. 20, 60, 120): ")?;
+            if let Ok(n) = lim.parse::<usize>() {
+                if n > 0 {
+                    settings.scan_limit = n;
+                }
+            }
+            continue;
+        }
+        let proto = match choice.as_str() {
+            "1" => scan::ScanProto::All,
+            "2" => scan::ScanProto::H2,
+            "3" => scan::ScanProto::H3,
+            "4" => scan::ScanProto::Wg,
+            _ => continue,
+        };
+        println!();
+        let sargs = scan::ScanArgs {
+            proto,
+            limit: Some(settings.scan_limit),
+            timeout_ms: 2500,
+        };
+        if let Err(e) = scan::run_scan(config_path, sargs).await {
+            eprintln!("{C_RED}✗ Scan failed:{C_RESET} {e:#}");
+        }
+        pause_enter();
+    }
+}
+
+async fn handle_accounts_and_setup_menu(
+    config_path: &str,
+    settings: &mut UiSettings,
+) -> Result<()> {
+    loop {
+        clear_screen();
+        println!("{C_CYAN}{C_BOLD}── Accounts, Credentials & Connection Settings ──{C_RESET}\n");
+
+        println!("  {C_BOLD}{C_BLUE}[WARP Device (config.json)]{C_RESET}");
+        println!("   1) Register (--force)             2) Refresh (GET /v0/reg/{{id}})");
+        println!("   3) Rotate Keys (PATCH /v0/reg)    4) Reset (delete registration & config.json)");
+        println!();
+        println!("  {C_BOLD}{C_BLUE}[Proton VPN Session]{C_RESET}");
+        println!("   5) Proton Login                   6) Proton Sync Servers");
+        println!("   7) Proton Select [CC] [-4|-6]     8) Proton Logout");
+        println!();
+        println!("  {C_BOLD}{C_BLUE}[TURN & Worker WS Config]{C_RESET}");
+        println!("   9) Configure TURN (turn.json)    10) Set Worker WS URI (ws.json)");
+        println!("  11) Set WS Domains (--ws-domains) 12) Sync WS Domains (--ws-sync)");
+        println!();
+        println!("  {C_BOLD}{C_BLUE}[Connection Defaults]{C_RESET}");
+        println!(
+            "  13) IP Stack: {:<18} 14) H2 Stability Verify (--h2-verify): {}",
             settings.ip_stack.label(),
             if settings.h2_verify { "ON" } else { "OFF" }
         );
-        println!("   9) Verbose Dev Logs: {:<10}  10) Custom SNI / MTU / PQ",
-            if settings.verbose_logs { "ON" } else { "OFF" }
+        println!(
+            "  15) Post-Quantum TLS: {:<10} 16) Custom SNI (--sni): {}",
+            if settings.no_pq { "OFF (--no-pq)" } else { "ON" },
+            settings.sni.as_deref().unwrap_or("default")
         );
-        println!("   11) Cover File (.hex)            12) Reset WARP Config");
+        println!(
+            "  17) TUN MTU (--mtu): {:<11} 18) Cover File (--cover-file): {}",
+            settings
+                .mtu
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "1280".into()),
+            settings.cover_file.as_deref().unwrap_or("none")
+        );
+        println!(
+            "  19) Verbose Dev Logs: {}",
+            if settings.verbose_logs {
+                "ON (Full debug)"
+            } else {
+                "OFF (Clean UI)"
+            }
+        );
         println!("   0) Back\n");
 
-        let choice = prompt("Select [0-12]: ")?;
+        let choice = prompt("Select [0-19]: ")?;
         match choice.as_str() {
             "0" | "" => return Ok(()),
             "1" => {
@@ -516,30 +724,39 @@ async fn handle_settings_menu(config_path: &str, settings: &mut UiSettings) -> R
                 pause_enter();
             }
             "2" => {
-                let sub = prompt("1=Refresh, 2=Rotate Keys: ")?;
-                let res = if sub == "2" {
-                    cli::rotate_keys(config_path).await
-                } else {
-                    cli::refresh_config(config_path).await
-                };
-                if let Err(e) = res {
+                if let Err(e) = cli::refresh_config(config_path).await {
                     eprintln!("{C_RED}✗{C_RESET} {e:#}");
                 }
                 pause_enter();
             }
             "3" => {
-                if let Err(e) = crate::providers::proton::run_proton_login().await {
+                if let Err(e) = cli::rotate_keys(config_path).await {
                     eprintln!("{C_RED}✗{C_RESET} {e:#}");
                 }
                 pause_enter();
             }
             "4" => {
+                let confirm = prompt("Delete WARP registration & config.json? Type YES: ")?;
+                if confirm == "YES" {
+                    if let Err(e) = cli::reset_config(config_path).await {
+                        eprintln!("{C_RED}✗{C_RESET} {e:#}");
+                    }
+                    pause_enter();
+                }
+            }
+            "5" => {
+                if let Err(e) = crate::providers::proton::run_proton_login().await {
+                    eprintln!("{C_RED}✗{C_RESET} {e:#}");
+                }
+                pause_enter();
+            }
+            "6" => {
                 if let Err(e) = crate::providers::proton::run_proton_sync().await {
                     eprintln!("{C_RED}✗{C_RESET} {e:#}");
                 }
                 pause_enter();
             }
-            "5" => {
+            "7" => {
                 let cc = prompt("Country code (empty=random): ")?;
                 let fam = prompt("Family [auto|4|6] (default auto): ")?;
                 let pref = match fam.as_str() {
@@ -557,54 +774,75 @@ async fn handle_settings_menu(config_path: &str, settings: &mut UiSettings) -> R
                 }
                 pause_enter();
             }
-            "6" => {
+            "8" => {
                 if let Err(e) = crate::providers::proton::run_proton_logout().await {
                     eprintln!("{C_RED}✗{C_RESET} {e:#}");
                 }
                 pause_enter();
             }
-            "7" => {
+            "9" => {
+                if let Err(e) = prompt_and_save_turn_config(true) {
+                    eprintln!("{C_RED}✗{C_RESET} {e:#}");
+                }
+                pause_enter();
+            }
+            "10" => {
+                let uri = prompt("Enter vless:// or trojan:// Worker URI: ")?;
+                if !uri.is_empty() {
+                    if let Err(e) = ws_worker::save_ws_uri(Path::new(ws_worker::WS_CONFIG_PATH), &uri)
+                    {
+                        eprintln!("{C_RED}✗{C_RESET} {e:#}");
+                    } else {
+                        println!("{C_GREEN}✓ Saved Worker URI to {}.{C_RESET}", ws_worker::WS_CONFIG_PATH);
+                    }
+                    pause_enter();
+                }
+            }
+            "11" => {
+                let p = prompt("Custom --ws-domains path (empty=default ws_domains.txt): ")?;
+                settings.ws_domains = if p.is_empty() { None } else { Some(p) };
+            }
+            "12" => {
+                if let Err(e) = ws_worker::DomainMatcher::load_or_sync_default(
+                    Path::new(ws_worker::DEFAULT_WS_DOMAINS_PATH),
+                    true,
+                )
+                .await
+                {
+                    eprintln!("{C_RED}✗{C_RESET} {e:#}");
+                } else {
+                    println!("{C_GREEN}✓ Synced ws_domains.txt from doctor-dns.{C_RESET}");
+                }
+                pause_enter();
+            }
+            "13" => {
                 settings.ip_stack = match settings.ip_stack {
                     IpStackPref::Auto => IpStackPref::Ipv6,
                     IpStackPref::Ipv6 => IpStackPref::Ipv4,
                     IpStackPref::Ipv4 => IpStackPref::Auto,
                 };
             }
-            "8" => settings.h2_verify = !settings.h2_verify,
-            "9" => settings.verbose_logs = !settings.verbose_logs,
-            "10" => {
-                let sni = prompt("Custom SNI (empty=keep/default): ")?;
-                if !sni.is_empty() {
-                    settings.sni = Some(sni);
-                }
-                let mtu = prompt("Custom MTU 576..9000 (empty=1280): ")?;
-                if !mtu.is_empty() {
-                    if let Ok(m) = mtu.parse::<u16>() {
-                        if (576..=9000).contains(&m) {
-                            settings.mtu = Some(m);
-                        }
+            "14" => settings.h2_verify = !settings.h2_verify,
+            "15" => settings.no_pq = !settings.no_pq,
+            "16" => {
+                let sni = prompt("Custom TLS SNI (empty=clear/default): ")?;
+                settings.sni = if sni.is_empty() { None } else { Some(sni) };
+            }
+            "17" => {
+                let mtu = prompt("Custom MTU 576..=9000 (empty=default 1280): ")?;
+                if mtu.is_empty() {
+                    settings.mtu = None;
+                } else if let Ok(m) = mtu.parse::<u16>() {
+                    if (576..=9000).contains(&m) {
+                        settings.mtu = Some(m);
                     }
                 }
-                let pq = prompt("Post-Quantum TLS? [y/n]: ")?;
-                if pq.eq_ignore_ascii_case("n") {
-                    settings.no_pq = true;
-                } else if pq.eq_ignore_ascii_case("y") {
-                    settings.no_pq = false;
-                }
             }
-            "11" => {
-                let p = prompt("Cover file path (empty to clear): ")?;
+            "18" => {
+                let p = prompt("Cover file path (--cover-file, empty to clear): ")?;
                 settings.cover_file = if p.is_empty() { None } else { Some(p) };
             }
-            "12" => {
-                let confirm = prompt("Delete WARP config.json? Type YES: ")?;
-                if confirm == "YES" {
-                    if let Err(e) = cli::reset_config(config_path).await {
-                        eprintln!("{C_RED}✗{C_RESET} {e:#}");
-                    }
-                    pause_enter();
-                }
-            }
+            "19" => settings.verbose_logs = !settings.verbose_logs,
             _ => {}
         }
         let _ = config::Config::load_from_file(config_path);
@@ -625,15 +863,20 @@ mod tests {
             sni: Some("custom.example.com".into()),
             mtu: Some(1400),
             cover_file: Some("cover.hex".into()),
+            ws_domains: Some("my_domains.txt".into()),
+            scan_limit: 80,
         };
         let mut args = ConnectArgs::default();
         args.h2 = true;
+        args.ws = true;
         s.apply_to(&mut args);
-        assert!(!args.ipv4 && args.ipv6);
+        assert!(args.ipv6);
+        assert!(!args.ipv4);
         assert!(args.h2_verify);
         assert!(args.no_pq);
         assert_eq!(args.sni.as_deref(), Some("custom.example.com"));
         assert_eq!(args.mtu, Some(1400));
         assert_eq!(args.cover_file.as_deref(), Some("cover.hex"));
+        assert_eq!(args.ws_domains.as_deref(), Some("my_domains.txt"));
     }
 }
