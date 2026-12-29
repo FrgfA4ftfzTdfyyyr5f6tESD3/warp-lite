@@ -14,4 +14,5 @@ object WarpCore {
     external fun nativeIsRunning(): Boolean
     external fun nativeGetLastError(): String
     external fun nativeRunCommand(cmd: String): String
+    external fun nativeDrainLogs(): String
 }

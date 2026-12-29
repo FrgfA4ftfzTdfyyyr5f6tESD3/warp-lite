@@ -6,10 +6,78 @@ use super::{
     set_running, set_tun_fd,
 };
 use crate::cli::{self, ParsedCommand};
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
-use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+unsafe extern "C" {
+    fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+    fn pipe(fds: *mut c_int) -> c_int;
+    fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+}
+
+static LOG_RING: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+static LOG_PIPE_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn log_ring() -> &'static Mutex<VecDeque<String>> {
+    LOG_RING.get_or_init(|| Mutex::new(VecDeque::with_capacity(256)))
+}
+
+fn push_android_log(line: &str) {
+    let tag = CString::new("warp-lite").unwrap();
+    if let Ok(cmsg) = CString::new(line) {
+        unsafe {
+            __android_log_write(4 /* ANDROID_LOG_INFO */, tag.as_ptr(), cmsg.as_ptr());
+        }
+    }
+    if let Ok(mut q) = log_ring().lock() {
+        if q.len() >= 200 {
+            q.pop_front();
+        }
+        q.push_back(line.to_string());
+    }
+}
+
+fn start_stdio_log_redirect() {
+    if LOG_PIPE_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    unsafe {
+        let mut fds = [0 as c_int; 2];
+        if pipe(fds.as_mut_ptr()) != 0 {
+            return;
+        }
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+        let _ = dup2(write_fd, 1); // stdout
+        let _ = dup2(write_fd, 2); // stderr
+        std::thread::Builder::new()
+            .name("warp-logcat".into())
+            .spawn(move || {
+                let mut buf = [0u8; 4096];
+                let mut pending = String::new();
+                loop {
+                    let n = read(read_fd, buf.as_mut_ptr() as *mut c_void, buf.len());
+                    if n <= 0 {
+                        break;
+                    }
+                    let chunk = String::from_utf8_lossy(&buf[..n as usize]);
+                    pending.push_str(&chunk);
+                    while let Some(pos) = pending.find('\n') {
+                        let line = pending[..pos].trim_end_matches('\r').to_string();
+                        pending.drain(..=pos);
+                        if !line.is_empty() {
+                            push_android_log(&line);
+                        }
+                    }
+                }
+            })
+            .ok();
+    }
+}
 
 type JNIEnv = *mut *const JNINativeInterface;
 type JavaVM = *mut *const JNIInvokeInterface;
@@ -196,8 +264,23 @@ pub extern "C" fn Java_com_warplite_app_WarpCore_nativeInit(
             register_protect_fn(jni_protect_socket);
         }
     }
+    start_stdio_log_redirect();
     let _ = runtime();
     0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_warplite_app_WarpCore_nativeDrainLogs(
+    env: JNIEnv,
+    _class: JClass,
+) -> JString {
+    let joined = if let Ok(mut q) = log_ring().lock() {
+        let lines: Vec<String> = q.drain(..).collect();
+        lines.join("\n")
+    } else {
+        String::new()
+    };
+    unsafe { string_to_jstring(env, &joined) }
 }
 
 #[unsafe(no_mangle)]

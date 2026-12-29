@@ -58,23 +58,30 @@ class MainActivity : AppCompatActivity() {
 
     private val statusPoller = object : Runnable {
         override fun run() {
-            val running = WarpCore.nativeIsRunning()
-            val err = WarpCore.nativeGetLastError()
-            if (running) {
-                tvStatus.text = "CONNECTED"
-                tvStatus.setTextColor(getColor(R.color.status_green))
-                btnConnect.text = "Disconnect"
-            } else {
-                tvStatus.text = if (err.isNotEmpty()) "ERROR" else "DISCONNECTED"
-                tvStatus.setTextColor(
-                    getColor(if (err.isNotEmpty()) R.color.status_red else R.color.status_dim)
-                )
-                btnConnect.text = "Connect"
-                if (err.isNotEmpty() && !tvLog.text.contains(err)) {
-                    appendLog("Error: $err")
+            try {
+                val logs = WarpCore.nativeDrainLogs()
+                if (logs.isNotEmpty()) {
+                    appendLog(logs)
                 }
+                val running = WarpCore.nativeIsRunning()
+                val err = WarpCore.nativeGetLastError()
+                if (running) {
+                    tvStatus.text = "CONNECTED"
+                    tvStatus.setTextColor(getColor(R.color.status_green))
+                    btnConnect.text = "Disconnect"
+                } else {
+                    tvStatus.text = if (err.isNotEmpty()) "ERROR" else "DISCONNECTED"
+                    tvStatus.setTextColor(
+                        getColor(if (err.isNotEmpty()) R.color.status_red else R.color.status_dim)
+                    )
+                    btnConnect.text = "Connect"
+                    if (err.isNotEmpty() && !tvLog.text.contains(err)) {
+                        appendLog("Error: $err")
+                    }
+                }
+            } catch (_: Throwable) {
             }
-            uiHandler.postDelayed(this, 1000)
+            uiHandler.postDelayed(this, 500)
         }
     }
 
