@@ -1,5 +1,6 @@
 /target
 config.json
+turn.json
 *.conf
 *.pem
 *.exe

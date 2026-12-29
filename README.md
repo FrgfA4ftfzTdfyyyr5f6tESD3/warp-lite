@@ -83,6 +83,7 @@ warp-lite connect <PROTOCOL_FLAG> [OPTIONS]
 - `-4, --ipv4` / `-6, --ipv6` — Force IPv4 or IPv6 for Tunnel 1 / WARP
 - `--h3` / `--h2` / `--wg` / `--wg-legacy` — Select WARP transport protocol (or exit hop in 3-tunnel mode)
 - `--proton [CC]` / `--wg-conf <PATH>` — Use Proton VPN (`proton.json`) or a standard `.conf` file
+- `--turn [HOST:PORT]` (`--turn-proto`, `--turn-port`, `--turn-user`, `--turn-pass`, `--turn-realm`, `--turn-sni`, `--turn-save`) — Relay non-WARP WireGuard (`--proton` or `--wg-conf`) through a TURN server. Pass `--turn-save` once to store credentials in `turn.json`, then run `--turn` without arguments on subsequent connects (use `-6` with `--proton --turn` to select dual-stack `4+6` Proton servers, or `-4` for IPv4-only; Cloudflare TURN blocks Cloudflare WARP endpoints)
 - `--roam` — Enable migration/roaming in chained modes (without `--roam`, chains stay permanent)
 - `--sni <HOST>` — Set and persist custom TLS SNI in `config.json`
 - `--h2-verify` — Verify H2 stability (32 large packets, ~5.6s) across Cloudflare-backed SNIs before chaining/bridging
@@ -106,8 +107,11 @@ warp-lite connect <PROTOCOL_FLAG> [OPTIONS]
 .\warp-lite.exe proton sync
 .\warp-lite.exe proton select NL -6
 
-# 4) Proton direct, 2-tunnel permanent, or roaming/3-tunnel migration
+# 4) Proton direct, over TURN (save once with --turn-save, then reuse --turn), 2-tunnel, or roaming
 .\warp-lite.exe connect --proton
+.\warp-lite.exe connect --proton NL --turn turn.cloudflare.com:3478 --turn-proto udp --turn-user <USER> --turn-pass <PASS> --turn-save
+.\warp-lite.exe connect --proton NL --turn
+.\warp-lite.exe connect --wg-conf my.conf --turn
 .\warp-lite.exe connect --h2 --proton NL
 .\warp-lite.exe connect --h2 --roam --proton NL
 .\warp-lite.exe connect --h2 --roam --proton NL --h3

@@ -1063,12 +1063,19 @@ pub async fn load_or_refresh_wg_profile(
     mtu: u16,
     allow_v4_fallback: bool,
     prefer_ipv6_override: Option<bool>,
+    force_v4_endpoint: bool,
 ) -> Result<WireGuardProfile> {
     let mut session = ProtonSession::load(Path::new(PROTON_CONFIG_PATH))?;
-    if let Some(pref) = prefer_ipv6_override {
-        session.prefer_ipv6 = pref;
+    if !force_v4_endpoint {
+        if let Some(pref) = prefer_ipv6_override {
+            session.prefer_ipv6 = pref;
+        }
     }
-    let prefer_ipv6 = session.prefer_ipv6;
+    let prefer_ipv6 = if force_v4_endpoint {
+        prefer_ipv6_override.unwrap_or(session.prefer_ipv6)
+    } else {
+        session.prefer_ipv6
+    };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -1076,7 +1083,11 @@ pub async fn load_or_refresh_wg_profile(
     let need_cert = session.cert_expires_at > 0 && now + 300 >= session.cert_expires_at;
     let mut updated = false;
 
-    if country.is_some() || session.server_entry_ip.is_empty() {
+    let need_v6_reswitch =
+        force_v4_endpoint && prefer_ipv6_override == Some(true) && !session.server_ipv6;
+    let need_v4_reswitch =
+        force_v4_endpoint && prefer_ipv6_override == Some(false) && session.server_ipv6;
+    if country.is_some() || session.server_entry_ip.is_empty() || need_v6_reswitch || need_v4_reswitch {
         if session.servers.is_empty() {
             bail!("no cached servers in '{PROTON_CONFIG_PATH}'; run `warp-lite proton sync` first");
         }
@@ -1085,7 +1096,7 @@ pub async fn load_or_refresh_wg_profile(
         } else {
             None
         };
-        let chosen = pick_random_server(&session.servers, country, prefer_ipv6, avoid).ok_or_else(|| {
+        let mut chosen = pick_random_server(&session.servers, country, prefer_ipv6, avoid).ok_or_else(|| {
             let key = country.unwrap_or("").trim().to_ascii_uppercase();
             crate::anyhow!(
                 "country '{}' is not available. Available countries: {}",
@@ -1093,6 +1104,23 @@ pub async fn load_or_refresh_wg_profile(
                 available_countries_str(&session.servers)
             )
         })?;
+        if force_v4_endpoint && prefer_ipv6_override == Some(false) && chosen.ipv6 {
+            let v4_only: Vec<ProtonServer> = session
+                .servers
+                .iter()
+                .filter(|s| {
+                    !s.ipv6
+                        && country
+                            .map(|cc| s.exit_country.eq_ignore_ascii_case(cc.trim()))
+                            .unwrap_or(true)
+                })
+                .cloned()
+                .collect();
+            if !v4_only.is_empty() {
+                let idx = crate::util::rand_range_usize(0, v4_only.len() - 1);
+                chosen = v4_only[idx].clone();
+            }
+        }
         if chosen.name != session.server_name || session.server_entry_ip.is_empty() {
             println!(
                 "[PROTON] Selected {} ({}, ipv6={})",
@@ -1119,7 +1147,7 @@ pub async fn load_or_refresh_wg_profile(
         updated = true;
     }
 
-    if prefer_ipv6 && session.server_ipv6 && session.server_entry_ipv6.is_empty() {
+    if !force_v4_endpoint && prefer_ipv6 && session.server_ipv6 && session.server_entry_ipv6.is_empty() {
         let aaaa = resolve_domain_aaaa(&session.server_domain).await;
         if !aaaa.is_empty() {
             session.server_entry_ipv6 = aaaa.clone();
@@ -1138,7 +1166,7 @@ pub async fn load_or_refresh_wg_profile(
         session.save(Path::new(PROTON_CONFIG_PATH))?;
     }
 
-    let ep_ip: IpAddr = if prefer_ipv6 {
+    let ep_ip: IpAddr = if !force_v4_endpoint && prefer_ipv6 {
         if !session.server_entry_ipv6.is_empty() {
             session
                 .server_entry_ipv6
@@ -1185,7 +1213,7 @@ pub async fn load_or_refresh_wg_profile(
         preshared_key: None,
         endpoint,
         ipv4: Some(PROTON_WG_CLIENT_V4.to_string()),
-        ipv6: if session.server_ipv6 {
+        ipv6: if session.server_ipv6 && !(force_v4_endpoint && prefer_ipv6_override == Some(false)) {
             Some(PROTON_WG_CLIENT_V6.to_string())
         } else {
             None
@@ -1193,6 +1221,7 @@ pub async fn load_or_refresh_wg_profile(
         mtu,
         keepalive_secs: 25,
         transport: WireGuardTransport::Standard,
+        turn: None,
     })
 }
 
@@ -1202,9 +1231,16 @@ pub async fn ensure_wg_conf_file(
     mtu: u16,
     allow_v4_fallback: bool,
     prefer_ipv6_override: Option<bool>,
+    force_v4_endpoint: bool,
 ) -> Result<std::path::PathBuf> {
-    let profile =
-        load_or_refresh_wg_profile(country, mtu, allow_v4_fallback, prefer_ipv6_override).await?;
+    let profile = load_or_refresh_wg_profile(
+        country,
+        mtu,
+        allow_v4_fallback,
+        prefer_ipv6_override,
+        force_v4_endpoint,
+    )
+    .await?;
     let conf_path = std::path::PathBuf::from(PROTON_WG_CONF_PATH);
     let priv_b64 = crate::util::b64_encode(&profile.private_key);
     let pub_b64 = crate::util::b64_encode(&profile.peer_public_key);

@@ -24,6 +24,7 @@ mod register;
 mod route;
 mod scan;
 mod tls;
+mod turn;
 mod tun_dev;
 mod util;
 mod wireguard;
@@ -61,6 +62,7 @@ async fn main() -> Result<()> {
                 args.mtu.unwrap_or(1280),
                 args.h2,
                 prefer_ipv6_override,
+                args.has_turn_flags(),
             )
             .await?,
         )
@@ -147,9 +149,66 @@ async fn main() -> Result<()> {
             )
             .await;
         }
-        let profile =
+        let mut profile =
             wireguard::WireGuardProfile::from_conf_file(Path::new(conf_path), args.mtu)?;
-        println!("[CONNECT] Connecting via WireGuard (.conf) to {} ...", profile.endpoint);
+        if args.has_turn_flags() {
+            let turn_path = Path::new(turn::TURN_CONFIG_PATH);
+            let saved = if turn_path.exists() {
+                Some(turn::TurnConfig::load_from_file(turn_path)?)
+            } else {
+                None
+            };
+            let base = profile.turn.take().or(saved);
+            let raw_server = args
+                .turn_server
+                .clone()
+                .or_else(|| base.as_ref().map(|b| b.server.clone()))
+                .context(
+                    "no TURN server specified and turn.json not found; pass --turn <HOST:PORT> --turn-user ... --turn-pass ... --turn-save once",
+                )?;
+            let proto = args
+                .turn_proto
+                .or_else(|| base.as_ref().map(|b| b.proto))
+                .unwrap_or(turn::TurnProto::Udp);
+            let server = if let Some(port) = args.turn_port {
+                turn::apply_port_override(&raw_server, port)
+            } else if args.turn_server.is_none() && args.turn_proto.is_some() {
+                turn::auto_port_for_cloudflare_proto(&raw_server, proto)
+            } else {
+                raw_server
+            };
+            let merged = turn::TurnConfig {
+                server,
+                sni: args.turn_sni.clone().or_else(|| base.as_ref().and_then(|b| b.sni.clone())),
+                username: args
+                    .turn_user
+                    .clone()
+                    .or_else(|| base.as_ref().map(|b| b.username.clone()))
+                    .unwrap_or_default(),
+                password: args
+                    .turn_pass
+                    .clone()
+                    .or_else(|| base.as_ref().map(|b| b.password.clone()))
+                    .unwrap_or_default(),
+                realm: args.turn_realm.clone().or_else(|| base.as_ref().and_then(|b| b.realm.clone())),
+                proto,
+            };
+            if args.turn_save {
+                merged.save(turn_path)?;
+                println!("[TURN] Saved TURN credentials to {}", turn_path.display());
+            }
+            profile.turn = Some(merged);
+        }
+        if let Some(ref turn_cfg) = profile.turn {
+            println!(
+                "[CONNECT] Connecting via WireGuard over TURN ({} {} -> {}) ...",
+                turn_cfg.proto.label(),
+                turn_cfg.server,
+                profile.endpoint
+            );
+        } else {
+            println!("[CONNECT] Connecting via WireGuard (.conf) to {} ...", profile.endpoint);
+        }
         return wireguard::run_wireguard_mode(profile, &[], cover_replay).await;
     }
 

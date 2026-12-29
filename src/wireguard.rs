@@ -42,6 +42,7 @@ pub struct WireGuardProfile {
     pub mtu: u16,
     pub keepalive_secs: u16,
     pub transport: WireGuardTransport,
+    pub turn: Option<crate::turn::TurnConfig>,
 }
 
 impl WireGuardProfile {
@@ -69,6 +70,7 @@ impl WireGuardProfile {
             } else {
                 WireGuardTransport::WarpModern
             },
+            turn: None,
         })
     }
 
@@ -84,6 +86,12 @@ impl WireGuardProfile {
         let mut addresses = Vec::new();
         let mut mtu = None;
         let mut keepalive = None;
+        let mut turn_server = None;
+        let mut turn_proto = None;
+        let mut turn_username = None;
+        let mut turn_password = None;
+        let mut turn_realm = None;
+        let mut turn_sni = None;
 
         for line in raw.lines() {
             let clean = line.split('#').next().unwrap_or("").trim();
@@ -104,9 +112,32 @@ impl WireGuardProfile {
                 "address" => addresses.extend(val.split(',').map(str::trim).map(String::from)),
                 "mtu" => mtu = val.parse::<u16>().ok(),
                 "persistentkeepalive" => keepalive = val.parse::<u16>().ok(),
+                "turnserver" => turn_server = (!val.is_empty()).then(|| val.to_string()),
+                "turnproto" => turn_proto = (!val.is_empty()).then(|| val.to_string()),
+                "turnusername" => turn_username = Some(val.to_string()),
+                "turnpassword" => turn_password = Some(val.to_string()),
+                "turnrealm" => turn_realm = (!val.is_empty()).then(|| val.to_string()),
+                "turnsni" => turn_sni = (!val.is_empty()).then(|| val.to_string()),
                 _ => {}
             }
         }
+
+        let turn = if let Some(server) = turn_server {
+            let proto = match turn_proto.as_deref() {
+                Some(raw_proto) => crate::turn::TurnProto::parse(raw_proto)?,
+                None => crate::turn::TurnProto::Udp,
+            };
+            Some(crate::turn::TurnConfig {
+                server,
+                sni: turn_sni,
+                username: turn_username.unwrap_or_default(),
+                password: turn_password.unwrap_or_default(),
+                realm: turn_realm,
+                proto,
+            })
+        } else {
+            None
+        };
 
         let (v4_addrs, v6_addrs) = split_v4_v6(&addresses);
 
@@ -120,6 +151,7 @@ impl WireGuardProfile {
             mtu: mtu_override.unwrap_or_else(|| mtu.unwrap_or(tun_dev::TUN_MTU)),
             keepalive_secs: keepalive.unwrap_or(WG_DEFAULT_KEEPALIVE_SECS),
             transport: WireGuardTransport::Standard,
+            turn,
         })
     }
 }
@@ -162,6 +194,10 @@ pub async fn run_wireguard_with_candidates(
     let mut connected = None;
     let mut last_err = None;
 
+    if profile.turn.is_some() && cover.is_some() {
+        println!("[WG] Ignoring --cover-file because TURN relay handles outer transport framing.");
+    }
+
     for (idx, &cand_ep) in candidates.iter().enumerate() {
         let mut tunn = Tunn::new(
             StaticSecret::from(profile.private_key),
@@ -171,10 +207,15 @@ pub async fn run_wireguard_with_candidates(
             0,
             None,
         );
-        let udp = crate::build_connected_udp_socket(cand_ep, WG_UDP_BUFFER_BYTES).await?;
-        if let Some(ref replay) = cover {
-            crate::dpi_bypass::cover::send_lead_in(&udp, replay, "WG").await?;
-        }
+        let link = if let Some(ref turn_cfg) = profile.turn {
+            WgLink::Turn(crate::turn::TurnRelay::connect(turn_cfg, cand_ep).await?)
+        } else {
+            let udp = crate::build_connected_udp_socket(cand_ep, WG_UDP_BUFFER_BYTES).await?;
+            if let Some(ref replay) = cover {
+                crate::dpi_bypass::cover::send_lead_in(&udp, replay, "WG").await?;
+            }
+            WgLink::Udp(udp)
+        };
         println!(
             "[WG] Handshaking ({mode_label}) {}/{} with {} (MTU: {}) ...",
             idx + 1,
@@ -186,7 +227,7 @@ pub async fn run_wireguard_with_candidates(
             hs_timeout,
             complete_handshake(
                 &mut tunn,
-                &udp,
+                &link,
                 cand_ep.ip(),
                 transport,
                 &mut udp_buf,
@@ -206,7 +247,7 @@ pub async fn run_wireguard_with_candidates(
         match res {
             Ok(session_tag) => {
                 profile.endpoint = cand_ep;
-                connected = Some((tunn, udp, session_tag));
+                connected = Some((tunn, link, session_tag));
                 break;
             }
             Err(err) => {
@@ -221,11 +262,12 @@ pub async fn run_wireguard_with_candidates(
         }
     }
 
-    let (tunn, udp, session_tag) = match connected {
+    let (tunn, link, session_tag) = match connected {
         Some(v) => v,
         None => return Err(last_err.unwrap_or_else(|| anyhow!("all WireGuard candidates failed"))),
     };
     let endpoint_ip = profile.endpoint.ip();
+    let bypass_ip = link.bypass_ip(endpoint_ip);
 
     println!(
         "[WG] Handshake completed with {} (tag={session_tag:02x?})",
@@ -271,13 +313,26 @@ pub async fn run_wireguard_with_candidates(
     });
 
     let fw_delay = Some(0);
-    let _route_guard =
-        route::RouteGuard::apply_with_fw(tun_dev::TUN_NAME, endpoint_ip, exclude_ips, fw_delay)
-            .map_err(|err| anyhow!("failed to configure routes: {err}"))?;
+    let _route_guard = if profile.ipv6.is_some() {
+        route::RouteGuard::apply_with_fw(tun_dev::TUN_NAME, bypass_ip, exclude_ips, fw_delay)
+    } else {
+        let dns_v4 = ["1.1.1.1".to_string(), "1.0.0.1".to_string()];
+        route::RouteGuard::apply_custom(
+            tun_dev::TUN_NAME,
+            bypass_ip,
+            exclude_ips,
+            profile.ipv4.is_some(),
+            true,
+            &dns_v4,
+            &[],
+            fw_delay,
+        )
+    }
+    .map_err(|err| anyhow!("failed to configure routes: {err}"))?;
 
     if let Err(err) = run_wg_io_loop(
         tunn,
-        udp,
+        link,
         endpoint_ip,
         transport,
         session_tag,
@@ -294,10 +349,58 @@ pub async fn run_wireguard_with_candidates(
     Ok(())
 }
 
+/// Outer packet transport used by WireGuard: direct UDP socket or TURN relay.
+enum WgLink {
+    Udp(UdpSocket),
+    Turn(crate::turn::TurnRelay),
+}
+
+impl WgLink {
+    fn bypass_ip(&self, peer_ip: IpAddr) -> IpAddr {
+        match self {
+            Self::Udp(_) => peer_ip,
+            Self::Turn(relay) => relay.server_ip(),
+        }
+    }
+
+    async fn send_raw(&self, data: &[u8]) -> Result<()> {
+        match self {
+            Self::Udp(udp) => {
+                if let Err(err) = udp.send(data).await {
+                    if crate::util::is_transient_udp_error(&err) {
+                        return Ok(());
+                    }
+                    return Err(err).context("UDP send error");
+                }
+                Ok(())
+            }
+            Self::Turn(relay) => relay.send(data).await,
+        }
+    }
+
+    async fn recv_raw(&self, buf: &mut [u8]) -> Result<usize> {
+        match self {
+            Self::Udp(udp) => udp.recv(buf).await.context("UDP receive error"),
+            Self::Turn(relay) => relay.recv(buf).await,
+        }
+    }
+
+    fn try_recv_raw(&self, buf: &mut [u8]) -> Result<Option<usize>> {
+        match self {
+            Self::Udp(udp) => match udp.try_recv(buf) {
+                Ok(n) => Ok(Some(n)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) => Err(e).context("UDP receive error"),
+            },
+            Self::Turn(relay) => Ok(relay.try_recv(buf)),
+        }
+    }
+}
+
 /// Sends the initial Noise handshake and waits until `boringtun` confirms session establishment.
 async fn complete_handshake(
     tunn: &mut Tunn,
-    udp: &UdpSocket,
+    link: &WgLink,
     endpoint_ip: IpAddr,
     transport: WireGuardTransport,
     udp_buf: &mut [u8],
@@ -307,7 +410,7 @@ async fn complete_handshake(
     let mut session_tag = [0u8; 4];
 
     if let TunnResult::WriteToNetwork(pkt) = tunn.format_handshake_initiation(enc_buf, false) {
-        send_wg_packet(udp, pkt, session_tag, transport).await?;
+        send_wg_packet(link, pkt, session_tag, transport).await?;
     }
 
     let mut timer = tokio::time::interval(WG_TIMER_INTERVAL);
@@ -315,11 +418,11 @@ async fn complete_handshake(
 
     loop {
         tokio::select! {
-            recv_res = udp.recv(udp_buf) => {
-                let n = recv_res.context("UDP receive error during handshake")?;
+            recv_res = link.recv_raw(udp_buf) => {
+                let n = recv_res.context("WireGuard receive error during handshake")?;
                 handle_decapsulate(
                     tunn,
-                    udp,
+                    link,
                     endpoint_ip,
                     &mut udp_buf[..n],
                     dec_buf,
@@ -333,7 +436,7 @@ async fn complete_handshake(
             }
             _ = timer.tick() => {
                 if let TunnResult::WriteToNetwork(pkt) = tunn.update_timers(enc_buf) {
-                    send_wg_packet(udp, pkt, session_tag, transport).await?;
+                    send_wg_packet(link, pkt, session_tag, transport).await?;
                 }
             }
         }
@@ -344,7 +447,7 @@ async fn complete_handshake(
 #[allow(clippy::too_many_arguments)]
 async fn run_wg_io_loop(
     mut tunn: Tunn,
-    udp: UdpSocket,
+    link: WgLink,
     endpoint_ip: IpAddr,
     transport: WireGuardTransport,
     mut session_tag: [u8; 4],
@@ -366,7 +469,7 @@ async fn run_wg_io_loop(
             }
             _ = timer.tick() => {
                 if let TunnResult::WriteToNetwork(pkt) = tunn.update_timers(&mut enc_buf) {
-                    send_wg_packet(&udp, pkt, session_tag, transport).await?;
+                    send_wg_packet(&link, pkt, session_tag, transport).await?;
                 }
             }
             maybe_pkt = rx_from_tun.recv() => {
@@ -374,24 +477,24 @@ async fn run_wg_io_loop(
                     break;
                 };
                 if let TunnResult::WriteToNetwork(pkt) = tunn.encapsulate(&ip_pkt, &mut enc_buf) {
-                    send_wg_packet(&udp, pkt, session_tag, transport).await?;
+                    send_wg_packet(&link, pkt, session_tag, transport).await?;
                 }
                 for _ in 0..64 {
                     match rx_from_tun.try_recv() {
                         Ok(more) => {
                             if let TunnResult::WriteToNetwork(pkt) = tunn.encapsulate(&more, &mut enc_buf) {
-                                send_wg_packet(&udp, pkt, session_tag, transport).await?;
+                                send_wg_packet(&link, pkt, session_tag, transport).await?;
                             }
                         }
                         Err(_) => break,
                     }
                 }
             }
-            recv_res = udp.recv(&mut udp_buf) => {
-                let mut n = recv_res.context("UDP receive error")?;
+            recv_res = link.recv_raw(&mut udp_buf) => {
+                let mut n = recv_res?;
                 handle_decapsulate(
                     &mut tunn,
-                    &udp,
+                    &link,
                     endpoint_ip,
                     &mut udp_buf[..n],
                     &mut dec_buf,
@@ -400,23 +503,20 @@ async fn run_wg_io_loop(
                     transport,
                 ).await?;
                 for _ in 0..64 {
-                    match udp.try_recv(&mut udp_buf) {
-                        Ok(more) => {
-                            n = more;
-                            handle_decapsulate(
-                                &mut tunn,
-                                &udp,
-                                endpoint_ip,
-                                &mut udp_buf[..n],
-                                &mut dec_buf,
-                                &tx_to_tun,
-                                &mut session_tag,
-                                transport,
-                            ).await?;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(e) => return Err(e).context("UDP receive error"),
-                    }
+                    let Some(more) = link.try_recv_raw(&mut udp_buf)? else {
+                        break;
+                    };
+                    n = more;
+                    handle_decapsulate(
+                        &mut tunn,
+                        &link,
+                        endpoint_ip,
+                        &mut udp_buf[..n],
+                        &mut dec_buf,
+                        &tx_to_tun,
+                        &mut session_tag,
+                        transport,
+                    ).await?;
                 }
             }
         }
@@ -438,7 +538,7 @@ async fn run_wg_io_loop(
 #[allow(clippy::too_many_arguments)]
 async fn handle_decapsulate(
     tunn: &mut Tunn,
-    udp: &UdpSocket,
+    link: &WgLink,
     endpoint_ip: IpAddr,
     src: &mut [u8],
     dst: &mut [u8],
@@ -477,7 +577,7 @@ async fn handle_decapsulate(
         }
     }
     while let TunnResult::WriteToNetwork(pkt) = res {
-        send_wg_packet(udp, pkt, *session_tag, transport).await?;
+        send_wg_packet(link, pkt, *session_tag, transport).await?;
         res = tunn.decapsulate(Some(endpoint_ip), &[], dst);
     }
 
@@ -509,7 +609,7 @@ pub(crate) fn build_warp_0xc0_handshake_init(pkt: &[u8], session_tag: [u8; 4]) -
 
 /// Applies WARP `0xC0` framing and random initiation tail when `WarpModern` is active, then sends.
 async fn send_wg_packet(
-    udp: &UdpSocket,
+    link: &WgLink,
     pkt: &mut [u8],
     session_tag: [u8; 4],
     transport: WireGuardTransport,
@@ -519,26 +619,14 @@ async fn send_wg_packet(
         if pkt.len() == WG_HANDSHAKE_INIT_LEN && orig_type == 1 {
             let framed = build_warp_0xc0_handshake_init(pkt, session_tag);
             println!("[WG] Sent handshake initiation ({}B, tag={session_tag:02x?})", framed.len());
-            if let Err(err) = udp.send(&framed).await {
-                if crate::util::is_transient_udp_error(&err) {
-                    return Ok(());
-                }
-                return Err(err).context("UDP send error");
-            }
-            return Ok(());
+            return link.send_raw(&framed).await;
         }
         add_session_affinity_tag(session_tag, pkt);
     } else if orig_type == 1 {
         println!("[WG] Sent handshake initiation ({}B)", pkt.len());
     }
 
-    if let Err(err) = udp.send(pkt).await {
-        if crate::util::is_transient_udp_error(&err) {
-            return Ok(());
-        }
-        return Err(err).context("UDP send error");
-    }
-    Ok(())
+    link.send_raw(pkt).await
 }
 
 /// Sets `0xC0` mask, relocates byte `4` to `7`, and writes the 4-byte `session_affinity_tag` into `[1..5]`.
@@ -636,10 +724,11 @@ mod tests {
         let mut session_tag = [0u8; 4];
 
         // 1. Client sends 0xC0-framed handshake init
+        let cli_link = WgLink::Udp(cli_udp);
         let TunnResult::WriteToNetwork(init) = client.format_handshake_initiation(&mut out, false) else {
             panic!("expected handshake init");
         };
-        send_wg_packet(&cli_udp, init, session_tag, WireGuardTransport::WarpModern)
+        send_wg_packet(&cli_link, init, session_tag, WireGuardTransport::WarpModern)
             .await
             .unwrap();
 
@@ -660,7 +749,7 @@ mod tests {
         srv_udp.send_to(resp, from).await.unwrap();
 
         // 3. Client receives 0xC2, extracts tag, completes handshake
-        let n = cli_udp.recv(&mut recv).await.unwrap();
+        let n = cli_link.recv_raw(&mut recv).await.unwrap();
         let (rtype, extracted) = clear_session_affinity_tag(&mut recv[..n]);
         assert_eq!(rtype, 2);
         assert_eq!(extracted, Some(srv_tag));
@@ -678,7 +767,7 @@ mod tests {
         let TunnResult::WriteToNetwork(enc) = client.encapsulate(&ip_pkt, &mut out) else {
             panic!("expected encrypted WG packet");
         };
-        send_wg_packet(&cli_udp, enc, session_tag, WireGuardTransport::WarpModern)
+        send_wg_packet(&cli_link, enc, session_tag, WireGuardTransport::WarpModern)
             .await
             .unwrap();
 
@@ -703,7 +792,7 @@ mod tests {
                 panic!("expected encrypted WG packet");
             };
             let wire = enc.to_vec();
-            send_wg_packet(&cli_udp, enc, session_tag, WireGuardTransport::WarpModern)
+            send_wg_packet(&cli_link, enc, session_tag, WireGuardTransport::WarpModern)
                 .await
                 .unwrap();
             let (n, _) = srv_udp.recv_from(&mut recv).await.unwrap();
@@ -753,5 +842,38 @@ mod tests {
             ),
             "stale packet outside replay window was accepted!"
         );
+    }
+
+    #[test]
+    fn conf_file_parses_turn_fields() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("warp_lite_turn_test_{}.conf", std::process::id()));
+        let content = "\
+[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Address = 10.2.0.2/32
+MTU = 1280
+TurnServer = 141.101.90.1:443
+TurnProto = tls
+TurnUsername = user123
+TurnPassword = pass456
+TurnRealm = cloudflare
+TurnSni = turn.cloudflare.com
+
+[Peer]
+PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+Endpoint = 1.2.3.4:51820
+";
+        std::fs::write(&path, content).unwrap();
+        let profile = WireGuardProfile::from_conf_file(&path, None).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let turn = profile.turn.expect("expected TurnConfig");
+        assert_eq!(turn.server, "141.101.90.1:443");
+        assert_eq!(turn.proto, crate::turn::TurnProto::Tls);
+        assert_eq!(turn.username, "user123");
+        assert_eq!(turn.password, "pass456");
+        assert_eq!(turn.realm.as_deref(), Some("cloudflare"));
+        assert_eq!(turn.sni.as_deref(), Some("turn.cloudflare.com"));
+        assert_eq!(profile.endpoint, "1.2.3.4:51820".parse::<SocketAddr>().unwrap());
     }
 }

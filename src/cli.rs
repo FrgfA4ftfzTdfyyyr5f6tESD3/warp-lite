@@ -27,6 +27,14 @@ Options (connect):
       --wg-legacy                  Use standard WireGuard framing (0x01..0x04)
       --wg-conf <PATH>             Use WireGuard with a standard .conf file
       --proton [CC]                Use Proton VPN session (random in [CC] or saved server)
+      --turn [HOST:PORT]           Relay non-WARP WireGuard via TURN (omit value to use saved turn.json)
+      --turn-proto <PROTO>         TURN transport: udp|udp4|udp6|tcp|tcp4|tcp6|tls|tls4|tls6 (default: udp)
+      --turn-port <PORT>           Override TURN server port (e.g. 443, 5349, 3478, 80)
+      --turn-user <USER>           TURN username
+      --turn-pass <PASS>           TURN password
+      --turn-realm <REALM>         TURN realm (optional)
+      --turn-sni <HOST>            TURN TLS SNI override (default: turn.cloudflare.com for CF IPs)
+      --turn-save                  Save TURN settings to turn.json for future `--turn` runs
       --no-pq                      Disable Post-Quantum key exchange
       --roam                       Enable migration/roaming in chained modes (without it: permanent)
       --sni <HOSTNAME>             Set and persist custom TLS SNI hostname
@@ -50,6 +58,8 @@ Examples:
   warp-lite connect --h3
   warp-lite connect --h2 -6
   warp-lite connect --h2 --proton NL --roam
+  warp-lite connect --proton NL --turn 141.101.90.1:443 --turn-proto tls --turn-user <U> --turn-pass <P>
+  warp-lite connect --wg-conf my.conf --turn 141.101.90.1:443 --turn-proto tls --turn-user <U> --turn-pass <P>
   warp-lite register --force
   warp-lite refresh
   warp-lite rotate-keys
@@ -66,6 +76,15 @@ pub struct ConnectArgs {
     pub wg_conf: Option<String>,
     pub proton: bool,
     pub proton_country: Option<String>,
+    pub turn: bool,
+    pub turn_save: bool,
+    pub turn_server: Option<String>,
+    pub turn_port: Option<u16>,
+    pub turn_proto: Option<crate::turn::TurnProto>,
+    pub turn_user: Option<String>,
+    pub turn_pass: Option<String>,
+    pub turn_realm: Option<String>,
+    pub turn_sni: Option<String>,
     pub no_pq: bool,
     pub roam: bool,
     pub h3: bool,
@@ -73,6 +92,20 @@ pub struct ConnectArgs {
     pub sni: Option<String>,
     pub cover_file: Option<String>,
     pub mtu: Option<u16>,
+}
+
+impl ConnectArgs {
+    pub fn has_turn_flags(&self) -> bool {
+        self.turn
+            || self.turn_save
+            || self.turn_server.is_some()
+            || self.turn_port.is_some()
+            || self.turn_proto.is_some()
+            || self.turn_user.is_some()
+            || self.turn_pass.is_some()
+            || self.turn_realm.is_some()
+            || self.turn_sni.is_some()
+    }
 }
 
 impl Default for ConnectArgs {
@@ -88,6 +121,15 @@ impl Default for ConnectArgs {
             wg_conf: None,
             proton: false,
             proton_country: None,
+            turn: false,
+            turn_save: false,
+            turn_server: None,
+            turn_port: None,
+            turn_proto: None,
+            turn_user: None,
+            turn_pass: None,
+            turn_realm: None,
+            turn_sni: None,
             no_pq: false,
             roam: false,
             h2_verify: false,
@@ -271,6 +313,50 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
                     }
                 }
             }
+            "--turn" => {
+                out.turn = true;
+                if let Some(v) = inline_val {
+                    out.turn_server = Some(v.to_string());
+                } else if let Some(next) = raw.get(idx + 1) {
+                    if !next.starts_with('-') {
+                        out.turn_server = Some(next.clone());
+                        idx += 1;
+                    }
+                }
+            }
+            "--turn-server" => {
+                out.turn = true;
+                out.turn_server = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+            }
+            "--turn-port" => {
+                out.turn = true;
+                let s = next_arg_value(&raw, &mut idx, inline_val, flag)?;
+                let port: u16 = s.parse().map_err(|_| anyhow!("invalid --turn-port '{s}'"))?;
+                if port == 0 {
+                    bail!("--turn-port must be between 1 and 65535");
+                }
+                out.turn_port = Some(port);
+            }
+            "--turn-save" => {
+                out.turn = true;
+                out.turn_save = true;
+            }
+            "--turn-proto" => {
+                let val = next_arg_value(&raw, &mut idx, inline_val, flag)?;
+                out.turn_proto = Some(crate::turn::TurnProto::parse(&val)?);
+            }
+            "--turn-user" => {
+                out.turn_user = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+            }
+            "--turn-pass" => {
+                out.turn_pass = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+            }
+            "--turn-realm" => {
+                out.turn_realm = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+            }
+            "--turn-sni" => {
+                out.turn_sni = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+            }
             "--no-pq" => out.no_pq = true,
             "--roam" => out.roam = true,
             "--h3" => out.h3 = true,
@@ -307,6 +393,15 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
         && out.wg_conf.is_none()
     {
         bail!("missing protocol flag for `connect` (use --h3, --h2, --wg, --wg-legacy, --proton [CC], or --wg-conf <PATH>)");
+    }
+
+    if out.has_turn_flags() {
+        if !out.proton && out.wg_conf.is_none() {
+            bail!("--turn only supports non-WARP WireGuard peers (`--proton [CC]` or `--wg-conf <PATH>`); Cloudflare TURN blocks relaying to Cloudflare WARP endpoints");
+        }
+        if out.h2 || out.h3 || out.wg || out.wg_legacy || out.roam {
+            bail!("--turn cannot be combined with WARP or chained modes (--h2, --h3, --wg, --wg-legacy, --roam)");
+        }
     }
 
     Ok(ParsedCommand::Connect(out))
@@ -656,5 +751,41 @@ mod tests {
         assert!(parse_cli_args_from(&s(&["connect", "--mtu", "abc"])).is_err());
         assert!(parse_cli_args_from(&s(&["connect", "-e", "1.2.3.4:443"])).is_err());
         assert!(parse_cli_args_from(&s(&["connect", "--warp-endpoint", "1.2.3.4:443"])).is_err());
+        // TURN CLI validation: rejected for WARP / chained modes, accepted for --proton and --wg-conf (including bare --turn)
+        assert!(parse_cli_args_from(&s(&["connect", "--wg", "--turn", "141.101.90.1:443"])).is_err());
+        assert!(parse_cli_args_from(&s(&["connect", "--h2", "--proton", "--turn", "141.101.90.1:443"])).is_err());
+        assert!(matches!(
+            parse_cli_args_from(&s(&["connect", "--proton", "NL", "--turn"])).unwrap(),
+            ParsedCommand::Connect(ConnectArgs {
+                proton: true,
+                turn: true,
+                turn_server: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_cli_args_from(&s(&[
+                "connect",
+                "--proton",
+                "NL",
+                "--turn",
+                "141.101.90.1:443",
+                "--turn-proto",
+                "tls",
+                "--turn-user",
+                "u1",
+                "--turn-pass",
+                "p1"
+            ]))
+            .unwrap(),
+            ParsedCommand::Connect(ConnectArgs {
+                proton: true,
+                turn_server: Some(ref srv),
+                turn_proto: Some(crate::turn::TurnProto::Tls),
+                turn_user: Some(ref u),
+                turn_pass: Some(ref p),
+                ..
+            }) if srv == "141.101.90.1:443" && u == "u1" && p == "p1"
+        ));
     }
 }
