@@ -14,9 +14,9 @@ fn main() {
         let manifest_path = std::path::Path::new(&manifest_dir)
             .join("assets")
             .join("warp-lite.manifest");
-        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-bin=warp-lite=/MANIFEST:EMBED");
         println!(
-            "cargo:rustc-link-arg=/MANIFESTINPUT:{}",
+            "cargo:rustc-link-arg-bin=warp-lite=/MANIFESTINPUT:{}",
             manifest_path.display()
         );
     } else {
