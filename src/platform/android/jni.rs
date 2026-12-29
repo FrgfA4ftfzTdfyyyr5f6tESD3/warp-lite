@@ -1,0 +1,261 @@
+//! Pure-`std` C-ABI JNI bridge for Android (`com.warplite.app.WarpCore`).
+//! Zero external `jni` crate required; uses standard JNI function table offsets.
+
+use super::{
+    is_running, last_error, register_protect_fn, request_stop, set_data_dir, set_last_error,
+    set_running, set_tun_fd,
+};
+use crate::cli::{self, ParsedCommand};
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int, c_void};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::OnceLock;
+
+type JNIEnv = *mut *const JNINativeInterface;
+type JavaVM = *mut *const JNIInvokeInterface;
+type JObject = *mut c_void;
+type JClass = *mut c_void;
+type JString = *mut c_void;
+type JMethodID = *mut c_void;
+type JBoolean = u8;
+type JInt = i32;
+
+const JNI_OK: c_int = 0;
+
+#[repr(C)]
+struct JNIInvokeInterface {
+    reserved0: *mut c_void,
+    reserved1: *mut c_void,
+    reserved2: *mut c_void,
+    destroy_java_vm: *mut c_void,
+    attach_current_thread:
+        unsafe extern "C" fn(vm: JavaVM, penv: *mut *mut c_void, args: *mut c_void) -> c_int,
+    detach_current_thread: unsafe extern "C" fn(vm: JavaVM) -> c_int,
+    get_env: unsafe extern "C" fn(vm: JavaVM, penv: *mut *mut c_void, version: c_int) -> c_int,
+}
+
+/// Minimal JNIEnv function table prefix up to the methods we use.
+/// Indices match the official Android NDK `jni.h` `JNINativeInterface` struct.
+#[repr(C)]
+struct JNINativeInterface {
+    _reserved: [*mut c_void; 4],
+    _get_version: *mut c_void,
+    _define_class: *mut c_void,
+    _find_class: *mut c_void,
+    _from_reflected_method: *mut c_void,
+    _from_reflected_field: *mut c_void,
+    _to_reflected_method: *mut c_void,
+    _get_superclass: *mut c_void,
+    _is_assignable_from: *mut c_void,
+    _to_reflected_field: *mut c_void,
+    _throw: *mut c_void,
+    _throw_new: *mut c_void,
+    _exception_occurred: *mut c_void,
+    _exception_describe: *mut c_void,
+    _exception_clear: *mut c_void,
+    _fatal_error: *mut c_void,
+    _push_local_frame: *mut c_void,
+    _pop_local_frame: *mut c_void,
+    new_global_ref: unsafe extern "C" fn(env: JNIEnv, lobj: JObject) -> JObject, // 21
+    delete_global_ref: unsafe extern "C" fn(env: JNIEnv, gref: JObject),        // 22
+    _delete_local_ref: *mut c_void,
+    _is_same_object: *mut c_void,
+    _new_local_ref: *mut c_void,
+    _ensure_local_capacity: *mut c_void,
+    _alloc_object: *mut c_void,
+    _new_object: *mut c_void,
+    _new_object_v: *mut c_void,
+    _new_object_a: *mut c_void,
+    get_object_class: unsafe extern "C" fn(env: JNIEnv, obj: JObject) -> JClass, // 31
+    _is_instance_of: *mut c_void,
+    get_method_id: unsafe extern "C" fn(
+        env: JNIEnv,
+        clazz: JClass,
+        name: *const c_char,
+        sig: *const c_char,
+    ) -> JMethodID, // 33
+    _call_object_methods: [*mut c_void; 3],
+    call_boolean_method: unsafe extern "C" fn(env: JNIEnv, obj: JObject, mid: JMethodID, ...) -> JBoolean, // 37
+    _call_more_methods: [*mut c_void; 126],
+    new_string_utf: unsafe extern "C" fn(env: JNIEnv, utf: *const c_char) -> JString, // 167
+    _get_string_utf_length: *mut c_void,
+    get_string_utf_chars:
+        unsafe extern "C" fn(env: JNIEnv, str_: JString, is_copy: *mut JBoolean) -> *const c_char, // 169
+    release_string_utf_chars:
+        unsafe extern "C" fn(env: JNIEnv, str_: JString, chars: *const c_char), // 170
+    _rest: [*mut c_void; 48],
+    get_java_vm: unsafe extern "C" fn(env: JNIEnv, vm: *mut JavaVM) -> c_int, // 219
+}
+
+static JAVA_VM: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static VPN_SERVICE_REF: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static PROTECT_METHOD_ID: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    TOKIO_RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build Tokio runtime for Android")
+    })
+}
+
+unsafe fn jstring_to_string(env: JNIEnv, s: JString) -> String {
+    if s.is_null() {
+        return String::new();
+    }
+    let funcs = unsafe { &**env };
+    let chars = unsafe { (funcs.get_string_utf_chars)(env, s, core::ptr::null_mut()) };
+    if chars.is_null() {
+        return String::new();
+    }
+    let out = unsafe { CStr::from_ptr(chars) }.to_string_lossy().into_owned();
+    unsafe { (funcs.release_string_utf_chars)(env, s, chars) };
+    out
+}
+
+unsafe fn string_to_jstring(env: JNIEnv, s: &str) -> JString {
+    let funcs = unsafe { &**env };
+    let cstr = CString::new(s).unwrap_or_else(|_| CString::new("invalid string").unwrap());
+    unsafe { (funcs.new_string_utf)(env, cstr.as_ptr()) }
+}
+
+extern "C" fn jni_protect_socket(fd: c_int) -> c_int {
+    let vm = JAVA_VM.load(Ordering::Acquire) as JavaVM;
+    let vpn_obj = VPN_SERVICE_REF.load(Ordering::Acquire);
+    let mid = PROTECT_METHOD_ID.load(Ordering::Acquire);
+    if vm.is_null() || vpn_obj.is_null() || mid.is_null() {
+        return 1;
+    }
+    unsafe {
+        let vm_funcs = &**vm;
+        let mut raw_env: *mut c_void = core::ptr::null_mut();
+        let mut attached_here = false;
+        let rc = (vm_funcs.get_env)(vm, &mut raw_env, 0x00010006 /* JNI_VERSION_1_6 */);
+        if rc != JNI_OK {
+            if (vm_funcs.attach_current_thread)(vm, &mut raw_env, core::ptr::null_mut()) != JNI_OK {
+                return 0;
+            }
+            attached_here = true;
+        }
+        let env = raw_env as JNIEnv;
+        let env_funcs = &**env;
+        let ok = (env_funcs.call_boolean_method)(env, vpn_obj, mid, fd);
+        if attached_here {
+            let _ = (vm_funcs.detach_current_thread)(vm);
+        }
+        c_int::from(ok != 0)
+    }
+}
+
+fn split_shell_args(raw: &str) -> Vec<String> {
+    raw.split_whitespace().map(ToString::to_string).collect()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_warplite_app_WarpCore_nativeInit(
+    env: JNIEnv,
+    _class: JClass,
+    data_dir: JString,
+    vpn_service: JObject,
+) -> JInt {
+    unsafe {
+        let dir = jstring_to_string(env, data_dir);
+        if !dir.is_empty() {
+            let _ = set_data_dir(&dir);
+        }
+        let funcs = &**env;
+        let mut vm: JavaVM = core::ptr::null_mut();
+        if (funcs.get_java_vm)(env, &mut vm) == JNI_OK && !vm.is_null() {
+            JAVA_VM.store(vm as *mut c_void, Ordering::Release);
+        }
+        if !vpn_service.is_null() {
+            let old = VPN_SERVICE_REF.swap((funcs.new_global_ref)(env, vpn_service), Ordering::AcqRel);
+            if !old.is_null() {
+                (funcs.delete_global_ref)(env, old);
+            }
+            let cls = (funcs.get_object_class)(env, vpn_service);
+            let name = CString::new("protect").unwrap();
+            let sig = CString::new("(I)Z").unwrap();
+            let mid = (funcs.get_method_id)(env, cls, name.as_ptr(), sig.as_ptr());
+            PROTECT_METHOD_ID.store(mid, Ordering::Release);
+            register_protect_fn(jni_protect_socket);
+        }
+    }
+    let _ = runtime();
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_warplite_app_WarpCore_nativeStartTunnel(
+    env: JNIEnv,
+    _class: JClass,
+    tun_fd: JInt,
+    args_str: JString,
+) -> JString {
+    if is_running() {
+        return unsafe { string_to_jstring(env, "tunnel is already running") };
+    }
+    let raw = unsafe { jstring_to_string(env, args_str) };
+    let mut argv = vec!["connect".to_string()];
+    argv.extend(split_shell_args(&raw));
+
+    let connect_args = match cli::parse_cli_args_from(&argv) {
+        Ok(ParsedCommand::Connect(c)) => c,
+        Ok(_) => return unsafe { string_to_jstring(env, "invalid connect arguments") },
+        Err(e) => return unsafe { string_to_jstring(env, &format!("{e:#}")) },
+    };
+
+    set_last_error(None);
+    set_tun_fd(tun_fd);
+    set_running(true);
+
+    runtime().spawn(async move {
+        let res = crate::run_connect(connect_args).await;
+        if let Err(err) = res {
+            set_last_error(Some(format!("{err:#}")));
+        }
+        set_running(false);
+    });
+
+    unsafe { string_to_jstring(env, "") }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_warplite_app_WarpCore_nativeStopTunnel(_env: JNIEnv, _class: JClass) {
+    request_stop();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_warplite_app_WarpCore_nativeIsRunning(_env: JNIEnv, _class: JClass) -> JBoolean {
+    u8::from(is_running())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_warplite_app_WarpCore_nativeGetLastError(
+    env: JNIEnv,
+    _class: JClass,
+) -> JString {
+    let msg = last_error().unwrap_or_default();
+    unsafe { string_to_jstring(env, &msg) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn Java_com_warplite_app_WarpCore_nativeRunCommand(
+    env: JNIEnv,
+    _class: JClass,
+    cmd_str: JString,
+) -> JString {
+    let raw = unsafe { jstring_to_string(env, cmd_str) };
+    let argv = split_shell_args(&raw);
+    let parsed = match cli::parse_cli_args_from(&argv) {
+        Ok(p) => p,
+        Err(e) => return unsafe { string_to_jstring(env, &format!("ERROR: {e:#}")) },
+    };
+    let res = runtime().block_on(cli::execute_parsed_command(crate::CONFIG_PATH, parsed));
+    match res {
+        Ok(_) => unsafe { string_to_jstring(env, "OK") },
+        Err(e) => unsafe { string_to_jstring(env, &format!("ERROR: {e:#}")) },
+    }
+}

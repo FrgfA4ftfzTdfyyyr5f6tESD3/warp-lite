@@ -438,7 +438,7 @@ pub(crate) async fn run_direct_roam_loop(
 
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = crate::platform::wait_for_shutdown() => {
                 println!("\n[SHUTDOWN] Ctrl+C received, cleaning up routes and exiting...");
                 break;
             }

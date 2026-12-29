@@ -155,7 +155,7 @@ impl Default for ConnectArgs {
     }
 }
 
-enum ParsedCommand {
+pub(crate) enum ParsedCommand {
     Menu,
     Help,
     Version,
@@ -194,7 +194,7 @@ fn parse_cli_args() -> Result<ParsedCommand> {
     parse_cli_args_from(&raw)
 }
 
-fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
+pub(crate) fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
     if raw.is_empty() {
         return Ok(ParsedCommand::Menu);
     }
@@ -470,7 +470,15 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
 
 /// Parses CLI arguments, executes `reset` or `register` if requested, and returns `ConnectArgs` for `connect`.
 pub async fn handle_cli(config_path: &str) -> Result<Option<ConnectArgs>> {
-    match parse_cli_args()? {
+    let parsed = parse_cli_args()?;
+    execute_parsed_command(config_path, parsed).await
+}
+
+pub(crate) async fn execute_parsed_command(
+    config_path: &str,
+    parsed: ParsedCommand,
+) -> Result<Option<ConnectArgs>> {
+    match parsed {
         ParsedCommand::Menu => {
             crate::ui::run_interactive_menu(config_path).await?;
             Ok(None)

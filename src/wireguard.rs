@@ -463,7 +463,7 @@ async fn run_wg_io_loop(
     loop {
         tokio::select! {
             biased;
-            _ = tokio::signal::ctrl_c() => {
+            _ = crate::platform::wait_for_shutdown() => {
                 println!("\n[SHUTDOWN] Ctrl+C received, cleaning up routes and exiting...");
                 break;
             }

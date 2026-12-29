@@ -172,7 +172,7 @@ pub async fn run_h3_mode(
                 }
                 let timeout = conn.timeout().unwrap_or(Duration::from_millis(250));
                 tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {
+                    _ = crate::platform::wait_for_shutdown() => {
                         bail!("Ctrl+C received during handshake");
                     }
                     res = udp.recv(&mut recv_buf) => {
@@ -274,7 +274,7 @@ pub async fn run_h3_mode(
         let sleep_dur = conn.timeout().unwrap_or(Duration::from_secs(30));
 
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = crate::platform::wait_for_shutdown() => {
                 let st = conn.stats();
                 println!(
                     "\n[SHUTDOWN] Ctrl+C received (quic_sent={}, quic_recv={}, lost={}, rx_tun_dropped={}), cleaning up routes and exiting...",

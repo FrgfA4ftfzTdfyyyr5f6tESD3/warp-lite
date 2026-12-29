@@ -30,6 +30,22 @@ pub fn create_tun_device_with_mtu(
         bail!("at least one of IPv4 or IPv6 address must be configured for TUN device");
     }
 
+    #[cfg(target_os = "android")]
+    if let Some(fd) = crate::platform::android::take_tun_fd() {
+        let dev = unsafe { AsyncDevice::from_fd(fd) }
+            .context("failed to attach tun-rs AsyncDevice to Android VpnService tun_fd")?;
+        let actual_name = dev.name().unwrap_or_else(|_| "tun0".to_string());
+        if let Ok(mut guard) = ACTIVE_TUN_NAME.lock() {
+            *guard = Some(actual_name.clone());
+        }
+        println!(
+            "[TUN] Attached Android VpnService fd={fd} (`{actual_name}`, IPv4: {}, IPv6: {}, MTU: {mtu})",
+            ipv4.unwrap_or("none"),
+            ipv6.unwrap_or("none"),
+        );
+        return Ok(dev);
+    }
+
     let mut builder = DeviceBuilder::new().mtu(mtu);
     #[cfg(not(target_os = "macos"))]
     {

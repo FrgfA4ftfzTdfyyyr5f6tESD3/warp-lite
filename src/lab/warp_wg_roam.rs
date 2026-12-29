@@ -405,7 +405,7 @@ pub async fn run_warp_wg_roam_over_h2_chain(
 
         loop {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
+                _ = crate::platform::wait_for_shutdown() => {
                     println!("\n[SHUTDOWN] Ctrl+C received during direct roam verify.");
                     let _ = stop_tx.send(()).await;
                     wg2_bridge_task.abort();

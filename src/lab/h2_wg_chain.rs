@@ -121,7 +121,7 @@ pub async fn run_h2_wg_chain(
     let mut tun_buf = vec![0u8; 2048];
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = crate::platform::wait_for_shutdown() => {
                 println!("\n[SHUTDOWN] Ctrl+C received, cleaning up routes and exiting...");
                 break;
             }
