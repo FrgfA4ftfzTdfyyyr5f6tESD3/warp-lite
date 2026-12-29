@@ -12,6 +12,7 @@ import android.widget.Spinner
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.chip.ChipGroup
 import java.util.concurrent.Executors
@@ -153,7 +154,7 @@ class MainActivity : AppCompatActivity() {
             action = WarpVpnService.ACTION_CONNECT
             putExtra(WarpVpnService.EXTRA_ARGS, args)
         }
-        startForegroundService(intent)
+        ContextCompat.startForegroundService(this, intent)
     }
 
     private fun runCliTask(cmd: String) {

@@ -76,16 +76,29 @@ struct JNINativeInterface {
     ) -> JMethodID, // 33
     _call_object_methods: [*mut c_void; 3],
     call_boolean_method: unsafe extern "C" fn(env: JNIEnv, obj: JObject, mid: JMethodID, ...) -> JBoolean, // 37
-    _call_more_methods: [*mut c_void; 126],
+    _call_more_methods: [*mut c_void; 129], // 38..166
     new_string_utf: unsafe extern "C" fn(env: JNIEnv, utf: *const c_char) -> JString, // 167
-    _get_string_utf_length: *mut c_void,
+    _get_string_utf_length: *mut c_void, // 168
     get_string_utf_chars:
         unsafe extern "C" fn(env: JNIEnv, str_: JString, is_copy: *mut JBoolean) -> *const c_char, // 169
     release_string_utf_chars:
         unsafe extern "C" fn(env: JNIEnv, str_: JString, chars: *const c_char), // 170
-    _rest: [*mut c_void; 48],
+    _rest: [*mut c_void; 48], // 171..218
     get_java_vm: unsafe extern "C" fn(env: JNIEnv, vm: *mut JavaVM) -> c_int, // 219
 }
+
+const _: () = {
+    let ptr_sz = core::mem::size_of::<*mut c_void>();
+    assert!(core::mem::offset_of!(JNINativeInterface, new_global_ref) == 21 * ptr_sz);
+    assert!(core::mem::offset_of!(JNINativeInterface, delete_global_ref) == 22 * ptr_sz);
+    assert!(core::mem::offset_of!(JNINativeInterface, get_object_class) == 31 * ptr_sz);
+    assert!(core::mem::offset_of!(JNINativeInterface, get_method_id) == 33 * ptr_sz);
+    assert!(core::mem::offset_of!(JNINativeInterface, call_boolean_method) == 37 * ptr_sz);
+    assert!(core::mem::offset_of!(JNINativeInterface, new_string_utf) == 167 * ptr_sz);
+    assert!(core::mem::offset_of!(JNINativeInterface, get_string_utf_chars) == 169 * ptr_sz);
+    assert!(core::mem::offset_of!(JNINativeInterface, release_string_utf_chars) == 170 * ptr_sz);
+    assert!(core::mem::offset_of!(JNINativeInterface, get_java_vm) == 219 * ptr_sz);
+};
 
 static JAVA_VM: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static VPN_SERVICE_REF: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
