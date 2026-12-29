@@ -1,10 +1,14 @@
 /target
 config.json
+proton.json
 turn.json
 endpoints.json
 ws.json
+ws_domains.txt
 *.conf
 *.pem
+*.hex
+*.bin
 *.exe
 android/app/src/main/jniLibs/
 android/app/build/
