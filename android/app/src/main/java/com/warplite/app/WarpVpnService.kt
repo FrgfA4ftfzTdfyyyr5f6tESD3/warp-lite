@@ -35,9 +35,10 @@ class WarpVpnService : VpnService() {
         val ips = WarpCore.nativeGetTunIps(args).split(",")
         val tunV4 = ips.getOrNull(0)?.takeIf { it.isNotBlank() } ?: "172.16.0.2"
         val tunV6 = ips.getOrNull(1)?.takeIf { it.isNotBlank() } ?: "2606:4700:110:8486::2"
+        val tunMtu = parseMtu(args)
         val builder = Builder()
             .setSession("warp-lite")
-            .setMtu(1280)
+            .setMtu(tunMtu)
             .addAddress(tunV4, 32)
             .addAddress(tunV6, 128)
             .addRoute("0.0.0.0", 0)
@@ -66,6 +67,23 @@ class WarpVpnService : VpnService() {
 
         startForegroundNotification("Connected • $args")
         return START_STICKY
+    }
+
+    private fun parseMtu(args: String): Int {
+        val tokens = args.trim().split(Regex("\\s+"))
+        for (i in tokens.indices) {
+            val tok = tokens[i]
+            val raw = when {
+                tok.startsWith("--mtu=") -> tok.removePrefix("--mtu=")
+                tok == "--mtu" && i + 1 < tokens.size -> tokens[i + 1]
+                else -> null
+            }
+            val parsed = raw?.toIntOrNull()
+            if (parsed != null && parsed in 576..9000) {
+                return parsed
+            }
+        }
+        return 1280
     }
 
     private fun stopTunnel() {

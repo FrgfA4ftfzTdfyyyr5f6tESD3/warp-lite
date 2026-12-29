@@ -290,12 +290,36 @@ pub extern "C" fn Java_com_warplite_app_WarpCore_nativeGetTunIps(
     args_str: JString,
 ) -> JString {
     let raw = unsafe { jstring_to_string(env, args_str) };
-    let tokens: Vec<&str> = raw.split_whitespace().collect();
-    let is_3tunnel = tokens.contains(&"--roam") && (tokens.contains(&"--h3") || tokens.contains(&"--wg"));
-    let is_proton = !is_3tunnel && tokens.contains(&"--proton");
-    let is_wg = tokens.contains(&"--wg") || tokens.contains(&"--wg-legacy");
+    let tokens = split_shell_args(&raw);
+    let wg_conf_path = tokens
+        .iter()
+        .enumerate()
+        .find_map(|(idx, tok)| {
+            if let Some(v) = tok.strip_prefix("--wg-conf=") {
+                Some(v.to_string())
+            } else if tok == "--wg-conf" {
+                tokens.get(idx + 1).cloned()
+            } else {
+                None
+            }
+        });
+    let is_3tunnel = tokens.iter().any(|a| a == "--roam")
+        && (tokens.iter().any(|a| a == "--h3") || tokens.iter().any(|a| a == "--wg"));
+    let is_proton = !is_3tunnel && tokens.iter().any(|a| a == "--proton");
+    let is_wg = tokens.iter().any(|a| a == "--wg" || a == "--wg-legacy");
 
-    let (v4, v6) = if is_proton {
+    let (v4, v6) = if let Some(conf_path) = wg_conf_path {
+        if let Ok(peer) =
+            crate::wireguard::WireGuardProfile::from_conf_file(std::path::Path::new(&conf_path), None)
+        {
+            (
+                peer.ipv4.unwrap_or_else(|| "10.2.0.2".to_string()),
+                peer.ipv6.unwrap_or_else(|| "2a07:b944::2:2".to_string()),
+            )
+        } else {
+            ("10.2.0.2".to_string(), "2a07:b944::2:2".to_string())
+        }
+    } else if is_proton {
         ("10.2.0.2".to_string(), "2a07:b944::2:2".to_string())
     } else if let Ok(cfg) = crate::config::Config::load_from_file(crate::CONFIG_PATH) {
         let target_cfg = if is_3tunnel {
