@@ -92,7 +92,7 @@ jobs:
           case "${{ matrix.target }}" in
             x86_64-unknown-linux-gnu)
               LIBSTDCXX_DIR="$(dirname "$(g++ -print-file-name=libstdc++.a)")"
-              RUSTFLAGS="-L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
+              BORING_BSSL_RUST_CPPLIB="static=stdc++" RUSTFLAGS="-L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
               ;;
             aarch64-unknown-linux-gnu)
               export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
@@ -100,7 +100,7 @@ jobs:
               export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
               export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
               LIBSTDCXX_DIR="$(dirname "$(aarch64-linux-gnu-g++ -print-file-name=libstdc++.a)")"
-              RUSTFLAGS="-L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
+              BORING_BSSL_RUST_CPPLIB="static=stdc++" RUSTFLAGS="-L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
               ;;
             armv7-unknown-linux-gnueabihf)
               export CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc
@@ -108,13 +108,13 @@ jobs:
               export AR_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-ar
               export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
               LIBSTDCXX_DIR="$(dirname "$(arm-linux-gnueabihf-g++ -print-file-name=libstdc++.a)")"
-              RUSTFLAGS="-L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
+              BORING_BSSL_RUST_CPPLIB="static=stdc++" RUSTFLAGS="-L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
+              ;;
+            x86_64-pc-windows-gnu)
+              BORING_BSSL_RUST_CPPLIB="static=stdc++" cargo build --release --target ${{ matrix.target }}
               ;;
             *-apple-darwin)
               BORING_BSSL_RUST_CPPLIB=c++ cargo build --release --target ${{ matrix.target }}
-              ;;
-            aarch64-pc-windows-msvc)
-              BORING_BSSL_RUST_CPPLIB="" cargo build --release --target ${{ matrix.target }}
               ;;
             *)
               cargo build --release --target ${{ matrix.target }}
