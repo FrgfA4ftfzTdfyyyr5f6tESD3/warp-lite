@@ -4,6 +4,7 @@ import android.net.VpnService
 
 object WarpCore {
     init {
+        System.loadLibrary("c++_shared")
         System.loadLibrary("warp_lite")
     }
 

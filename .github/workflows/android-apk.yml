@@ -42,6 +42,10 @@ jobs:
       - name: Build Rust cdylib (arm64-v8a + armeabi-v7a)
         run: |
           cargo ndk -t arm64-v8a -t armeabi-v7a -o android/app/src/main/jniLibs build --release --lib
+          NDK_LIB="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib"
+          cp "${NDK_LIB}/aarch64-linux-android/libc++_shared.so" android/app/src/main/jniLibs/arm64-v8a/
+          cp "${NDK_LIB}/arm-linux-androideabi/libc++_shared.so" android/app/src/main/jniLibs/armeabi-v7a/
+          rm -f android/app/src/main/jniLibs/*/libquiche.so android/app/src/main/jniLibs/*/libboringtun.so android/app/src/main/jniLibs/*/libtun_rs.so
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4

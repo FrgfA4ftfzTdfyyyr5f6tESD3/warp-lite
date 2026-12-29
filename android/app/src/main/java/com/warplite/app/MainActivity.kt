@@ -81,14 +81,18 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        WarpCore.nativeInit(filesDir.absolutePath, null)
-
         tvStatus = findViewById(R.id.tvStatus)
         tvLog = findViewById(R.id.tvLog)
         btnConnect = findViewById(R.id.btnConnect)
         spinnerMode = findViewById(R.id.spinnerMode)
         chipStack = findViewById(R.id.chipStack)
         etExtraArg = findViewById(R.id.etExtraArg)
+
+        try {
+            WarpCore.nativeInit(filesDir.absolutePath, null)
+        } catch (t: Throwable) {
+            appendLog("Init error: ${t.message}")
+        }
 
         spinnerMode.adapter = ArrayAdapter(
             this,
