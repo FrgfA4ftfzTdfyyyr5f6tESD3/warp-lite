@@ -87,72 +87,88 @@ pub(crate) async fn open_h2_netstack_with_mtu(
         candidates.truncate(12);
     }
 
-    let mut last_err = None;
-    let mut h2_tunnel_opt = None;
-    if candidates.len() == 1 {
-        for attempt in 1..=3 {
-            match masque_h2::connect_h2_once(
-                candidates[0],
-                sni,
-                &connect_uri,
-                client_cert_der,
-                client_key_der,
-                pq_enabled,
-            )
-            .await
-            {
-                Ok(tunnel) => {
-                    h2_tunnel_opt = Some(tunnel);
-                    break;
-                }
-                Err(err) => {
-                    if attempt < 3 {
-                        eprintln!("[LAB][H2] Attempt {attempt}/3 on {} failed ({err:#}); retrying ...", candidates[0]);
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                    last_err = Some(err);
-                }
-            }
-        }
+    let (tx_to_h2, mut rx_from_h2, h2_task) = if args.h2_verify {
+        let src_v4: std::net::Ipv4Addr = crate::parse_config_ip(&cfg.ipv4, "ipv4")?;
+        let verified = crate::dpi_bypass::h2_verify::connect_verified_h2(
+            &candidates,
+            sni,
+            &connect_uri,
+            src_v4,
+            client_cert_der,
+            client_key_der,
+            pq_enabled,
+        )
+        .await?;
+        (verified.tx_to_h2, verified.rx_from_h2, verified.h2_task)
     } else {
-        let total = candidates.len();
-        for (idx, &cand) in candidates.iter().enumerate() {
-            match masque_h2::connect_h2_once(
-                cand,
-                sni,
-                &connect_uri,
-                client_cert_der,
-                client_key_der,
-                pq_enabled,
-            )
-            .await
-            {
-                Ok(tunnel) => {
-                    h2_tunnel_opt = Some(tunnel);
-                    break;
+        let mut last_err = None;
+        let mut h2_tunnel_opt = None;
+        if candidates.len() == 1 {
+            for attempt in 1..=3 {
+                match masque_h2::connect_h2_once(
+                    candidates[0],
+                    sni,
+                    &connect_uri,
+                    client_cert_der,
+                    client_key_der,
+                    pq_enabled,
+                )
+                .await
+                {
+                    Ok(tunnel) => {
+                        h2_tunnel_opt = Some(tunnel);
+                        break;
+                    }
+                    Err(err) => {
+                        if attempt < 3 {
+                            eprintln!("[LAB][H2] Attempt {attempt}/3 on {} failed ({err:#}); retrying ...", candidates[0]);
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                        last_err = Some(err);
+                    }
                 }
-                Err(err) => {
-                    eprintln!("[LAB][H2] Candidate {}/{total} ({cand}) failed ({err:#}); trying next ...", idx + 1);
-                    last_err = Some(err);
+            }
+        } else {
+            let total = candidates.len();
+            for (idx, &cand) in candidates.iter().enumerate() {
+                match masque_h2::connect_h2_once(
+                    cand,
+                    sni,
+                    &connect_uri,
+                    client_cert_der,
+                    client_key_der,
+                    pq_enabled,
+                )
+                .await
+                {
+                    Ok(tunnel) => {
+                        h2_tunnel_opt = Some(tunnel);
+                        break;
+                    }
+                    Err(err) => {
+                        eprintln!("[LAB][H2] Candidate {}/{total} ({cand}) failed ({err:#}); trying next ...", idx + 1);
+                        last_err = Some(err);
+                    }
                 }
             }
         }
-    }
-    let h2_tunnel = match h2_tunnel_opt {
-        Some(t) => t,
-        None => return Err(last_err.unwrap_or_else(|| anyhow!("H2 connect failed"))),
+        let h2_tunnel = match h2_tunnel_opt {
+            Some(t) => t,
+            None => return Err(last_err.unwrap_or_else(|| anyhow!("H2 connect failed"))),
+        };
+
+        let (tx_to_h2, rx_from_stack) = mpsc::channel::<Vec<u8>>(1024);
+        let (tx_to_stack, rx_from_h2) = mpsc::channel::<Vec<u8>>(1024);
+        let h2_task = tokio::spawn(async move {
+            if let Err(err) = masque_h2::run_h2_io(h2_tunnel, rx_from_stack, tx_to_stack).await {
+                eprintln!("[LAB][H2] tunnel exited with error: {err}");
+            }
+        });
+        (tx_to_h2, rx_from_h2, h2_task)
     };
 
-    let (tx_to_h2, rx_from_stack) = mpsc::channel::<Vec<u8>>(1024);
-    let (tx_to_stack, mut rx_from_h2) = mpsc::channel::<Vec<u8>>(1024);
     let (udp_in_tx, udp_read) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr)>(1024);
     let (udp_write, mut udp_out_rx) = mpsc::channel::<(Vec<u8>, SocketAddr, SocketAddr)>(1024);
-
-    let h2_task = tokio::spawn(async move {
-        if let Err(err) = masque_h2::run_h2_io(h2_tunnel, rx_from_stack, tx_to_stack).await {
-            eprintln!("[LAB][H2] tunnel exited with error: {err}");
-        }
-    });
 
     let stack_in_task = tokio::spawn(async move {
         while let Some(pkt) = rx_from_h2.recv().await {

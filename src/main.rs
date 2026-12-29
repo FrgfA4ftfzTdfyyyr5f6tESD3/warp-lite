@@ -267,6 +267,65 @@ async fn run_h2_mode(
         candidates.truncate(12);
     }
 
+    if args.h2_verify {
+        let src_v4: Ipv4Addr = parse_config_ip(&cfg.ipv4, "ipv4")?;
+        let mut failed_pairs: Vec<(SocketAddr, String)> = Vec::new();
+        loop {
+            let verified = dpi_bypass::h2_verify::connect_verified_h2_excluding(
+                &candidates,
+                sni,
+                &connect_uri,
+                src_v4,
+                client_cert_der,
+                client_key_der,
+                pq_enabled,
+                &failed_pairs,
+            )
+            .await?;
+            let ep = verified.endpoint;
+            let chosen_sni = verified.sni.clone();
+            let tun = Arc::new(tun_dev::create_tun_device_with_mtu(
+                Some(cfg.ipv4.as_str()),
+                Some(cfg.ipv6.as_str()),
+                mtu,
+            )?);
+            let _route_guard =
+                route::RouteGuard::apply_with_fw("warp0", ep.ip(), &cfg.exclude_ips, Some(0))
+                    .map_err(|err| anyhow!("failed to configure routes: {err}"))?;
+            let tun_bridge = Arc::clone(&tun);
+            let tx_to_h2 = verified.tx_to_h2;
+            let rx_from_h2 = verified.rx_from_h2;
+            let mut h2_task = verified.h2_task;
+            let bridge_task = tokio::spawn(async move {
+                if let Err(err) =
+                    bridge::run_tunnel_bridge_with_mtu(tun_bridge, "H2/TCP", mtu, tx_to_h2, rx_from_h2)
+                        .await
+                {
+                    eprintln!("[BRIDGE] exited with error: {err}");
+                }
+            });
+            let mut user_exit = false;
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    println!("\n[SHUTDOWN] Ctrl+C received, cleaning up routes and exiting...");
+                    h2_task.abort();
+                    user_exit = true;
+                }
+                _ = &mut h2_task => {}
+            }
+            bridge_task.abort();
+            drop(_route_guard);
+            drop(tun);
+            if user_exit {
+                return Ok(());
+            }
+            eprintln!(
+                "[H2-VERIFY] Tunnel {ep} (SNI: {chosen_sni}) dropped after connect; switching to next healthy (IP, SNI) ..."
+            );
+            failed_pairs.push((ep, chosen_sni));
+        }
+    }
+
     let mut connected_addr = remote_addr;
     let mut h2_tunnel_opt = None;
     let mut last_err = None;

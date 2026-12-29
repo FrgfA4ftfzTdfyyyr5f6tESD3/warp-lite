@@ -30,6 +30,7 @@ Options (connect):
       --no-pq                      Disable Post-Quantum key exchange
       --roam                       Enable migration/roaming in chained modes (without it: permanent)
       --sni <HOSTNAME>             Set and persist custom TLS SNI hostname
+      --h2-verify                  Verify H2 stability (20 packets) across Cloudflare SNIs before use
       --cover-file <PATH>          Replay Protocol 19 (.hex/.bin) cover on direct UDP
       --mtu <576..=9000>           Set TUN interface MTU
   -h, --help                       Print help
@@ -68,6 +69,7 @@ pub struct ConnectArgs {
     pub no_pq: bool,
     pub roam: bool,
     pub h3: bool,
+    pub h2_verify: bool,
     pub sni: Option<String>,
     pub cover_file: Option<String>,
     pub mtu: Option<u16>,
@@ -88,6 +90,7 @@ impl Default for ConnectArgs {
             proton_country: None,
             no_pq: false,
             roam: false,
+            h2_verify: false,
             sni: None,
             cover_file: None,
             mtu: None,
@@ -271,6 +274,7 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
             "--no-pq" => out.no_pq = true,
             "--roam" => out.roam = true,
             "--h3" => out.h3 = true,
+            "--h2-verify" => out.h2_verify = true,
             "--sni" => {
                 out.sni = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
             }
@@ -620,8 +624,13 @@ mod tests {
             })
         ));
         assert!(matches!(
-            parse_cli_args_from(&s(&["connect", "--h3"])).unwrap(),
-            ParsedCommand::Connect(ConnectArgs { h3: true, .. })
+            parse_cli_args_from(&s(&["connect", "--h2", "--h2-verify", "-4"])).unwrap(),
+            ParsedCommand::Connect(ConnectArgs {
+                h2: true,
+                h2_verify: true,
+                ipv4: true,
+                ..
+            })
         ));
         assert!(matches!(
             parse_cli_args_from(&s(&["connect", "--proton", "NL", "--h2"])).unwrap(),

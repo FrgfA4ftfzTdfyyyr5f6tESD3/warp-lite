@@ -85,6 +85,7 @@ warp-lite connect <PROTOCOL_FLAG> [OPTIONS]
 - `--proton [CC]` / `--wg-conf <PATH>` — Use Proton VPN (`proton.json`) or a standard `.conf` file
 - `--roam` — Enable migration/roaming in chained modes (without `--roam`, chains stay permanent)
 - `--sni <HOST>` — Set and persist custom TLS SNI in `config.json`
+- `--h2-verify` — Verify H2 stability (32 large packets, ~5.6s) across Cloudflare-backed SNIs before chaining/bridging
 - `--cover-file <PATH>` — Replay Protocol 19 `.hex` / `.bin` cover traffic on direct UDP
 - `--mtu <576..=9000>` — Override TUN MTU (default `1280`)
 - `--no-pq` — Disable Post-Quantum TLS key exchange (`X25519MLKEM768`)
