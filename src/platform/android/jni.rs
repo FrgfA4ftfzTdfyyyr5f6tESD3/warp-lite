@@ -284,6 +284,44 @@ pub extern "C" fn Java_com_warplite_app_WarpCore_nativeDrainLogs(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn Java_com_warplite_app_WarpCore_nativeGetTunIps(
+    env: JNIEnv,
+    _class: JClass,
+    args_str: JString,
+) -> JString {
+    let raw = unsafe { jstring_to_string(env, args_str) };
+    let is_proton = raw.split_whitespace().any(|a| a == "--proton");
+    let is_wg = raw.split_whitespace().any(|a| a == "--wg" || a == "--wg-legacy");
+
+    let (v4, v6) = if is_proton {
+        ("10.2.0.2".to_string(), "2a07:b944::2:2".to_string())
+    } else if let Ok(cfg) = crate::config::Config::load_from_file(crate::CONFIG_PATH) {
+        let (raw_v4, raw_v6) = if is_wg {
+            cfg.wireguard
+                .as_ref()
+                .map(|w| (w.ipv4.as_str(), w.ipv6.as_str()))
+                .unwrap_or((cfg.ipv4.as_str(), cfg.ipv6.as_str()))
+        } else {
+            (cfg.ipv4.as_str(), cfg.ipv6.as_str())
+        };
+        let v4 = raw_v4.split('/').next().unwrap_or("172.16.0.2").trim().to_string();
+        let v6 = raw_v6
+            .split('/')
+            .next()
+            .unwrap_or("2606:4700:110:8486::2")
+            .trim()
+            .to_string();
+        (v4, v6)
+    } else {
+        (
+            "172.16.0.2".to_string(),
+            "2606:4700:110:8486::2".to_string(),
+        )
+    };
+    unsafe { string_to_jstring(env, &format!("{v4},{v6}")) }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn Java_com_warplite_app_WarpCore_nativeStartTunnel(
     env: JNIEnv,
     _class: JClass,

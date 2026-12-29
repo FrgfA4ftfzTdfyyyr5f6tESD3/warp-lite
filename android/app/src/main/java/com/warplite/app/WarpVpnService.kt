@@ -32,12 +32,14 @@ class WarpVpnService : VpnService() {
 
         WarpCore.nativeInit(filesDir.absolutePath, this)
 
-        val isProton = args.contains("--proton")
+        val ips = WarpCore.nativeGetTunIps(args).split(",")
+        val tunV4 = ips.getOrNull(0)?.takeIf { it.isNotBlank() } ?: "172.16.0.2"
+        val tunV6 = ips.getOrNull(1)?.takeIf { it.isNotBlank() } ?: "2606:4700:110:8486::2"
         val builder = Builder()
             .setSession("warp-lite")
             .setMtu(1280)
-            .addAddress(if (isProton) "10.2.0.2" else "172.16.0.2", 32)
-            .addAddress(if (isProton) "2a07:b944::2:2" else "2606:4700:110:8486::2", 128)
+            .addAddress(tunV4, 32)
+            .addAddress(tunV6, 128)
             .addRoute("0.0.0.0", 0)
             .addRoute("::", 0)
             .addDnsServer("1.1.1.1")

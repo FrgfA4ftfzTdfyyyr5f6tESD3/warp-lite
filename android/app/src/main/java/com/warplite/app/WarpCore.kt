@@ -15,4 +15,5 @@ object WarpCore {
     external fun nativeGetLastError(): String
     external fun nativeRunCommand(cmd: String): String
     external fun nativeDrainLogs(): String
+    external fun nativeGetTunIps(args: String): String
 }
