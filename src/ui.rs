@@ -206,7 +206,7 @@ fn print_banner(config_path: &str, settings: &UiSettings) {
         "{C_CYAN}{C_BOLD}╭──────────────────────────────────────────────────────────────────────────╮{C_RESET}"
     );
     println!(
-        "{C_CYAN}{C_BOLD}│{C_RESET}  {C_BOLD}warp-lite v{}{C_RESET}  {C_DIM}•  Interactive Terminal Menu{C_RESET}                              {C_CYAN}{C_BOLD}│{C_RESET}",
+        "{C_CYAN}{C_BOLD}│{C_RESET}  {C_BOLD}warp-lite v{}{C_RESET}  {C_DIM}•  Interactive Terminal Menu{C_RESET}                           {C_CYAN}{C_BOLD}│{C_RESET}",
         env!("CARGO_PKG_VERSION")
     );
     println!(
@@ -295,25 +295,25 @@ pub async fn run_interactive_menu(config_path: &str) -> Result<()> {
         print_banner(config_path, &settings);
 
         println!("  {C_BOLD}{C_BLUE}[WARP Connect]{C_RESET}");
-        println!("   {C_BOLD} 1){C_RESET} WARP HTTP/2             {C_DIM}(--h2)           HTTP/2 over TCP + BoringSSL to WARP{C_RESET}");
-        println!("   {C_BOLD} 2){C_RESET} WARP H2 + Worker WS     {C_DIM}(--h2 --ws)      Route matching domains via Worker WebSocket{C_RESET}");
-        println!("   {C_BOLD} 3){C_RESET} WARP HTTP/3             {C_DIM}(--h3)           MASQUE HTTP/3 (QUIC) to WARP{C_RESET}");
-        println!("   {C_BOLD} 4){C_RESET} WARP WireGuard 0xC0     {C_DIM}(--wg)           WireGuard with WARP 0xC0 obfuscated framing{C_RESET}");
-        println!("   {C_BOLD} 5){C_RESET} WARP WireGuard Legacy   {C_DIM}(--wg-legacy)    Standard WireGuard framing (0x01..0x04){C_RESET}");
-        println!("   {C_BOLD} 6){C_RESET} Custom WireGuard .conf  {C_DIM}(--wg-conf)      WireGuard with a standard .conf file{C_RESET}");
+        println!("   {C_BOLD} 1){C_RESET} WARP HTTP/2             {C_DIM}(--h2)            HTTP/2 over TCP + BoringSSL to WARP{C_RESET}");
+        println!("   {C_BOLD} 2){C_RESET} WARP H2 + Worker WS     {C_DIM}(--h2 --ws)       Route matching domains via Worker WebSocket{C_RESET}");
+        println!("   {C_BOLD} 3){C_RESET} WARP HTTP/3             {C_DIM}(--h3)            MASQUE HTTP/3 (QUIC) to WARP{C_RESET}");
+        println!("   {C_BOLD} 4){C_RESET} WARP WireGuard 0xC0     {C_DIM}(--wg)            WireGuard with WARP 0xC0 obfuscated framing{C_RESET}");
+        println!("   {C_BOLD} 5){C_RESET} WARP WireGuard Legacy   {C_DIM}(--wg-legacy)     Standard WireGuard framing (0x01..0x04){C_RESET}");
+        println!("   {C_BOLD} 6){C_RESET} Custom WireGuard .conf  {C_DIM}(--wg-conf)       WireGuard with a standard .conf file{C_RESET}");
         println!();
         println!("  {C_BOLD}{C_BLUE}[Proton / Chained / TURN]{C_RESET}");
-        println!("   {C_BOLD} 7){C_RESET} Proton Direct           {C_DIM}(--proton)       Direct Proton VPN WireGuard session{C_RESET}");
-        println!("   {C_BOLD} 8){C_RESET} 2-Tunnel Permanent      {C_DIM}(--h2 --proton)  Permanent chained mode (H2 -> Proton){C_RESET}");
-        println!("   {C_BOLD} 9){C_RESET} 2-Tunnel Roam           {C_DIM}(--h2 --roam)    Chained mode with migration/roaming (H2 -> Proton){C_RESET}");
-        println!("   {C_BOLD}10){C_RESET} 3-Tunnel H3 Roam        {C_DIM}(--roam --h3)    3-Tunnel roaming (H2 -> Proton -> WARP H3){C_RESET}");
-        println!("   {C_BOLD}11){C_RESET} 3-Tunnel WG Roam        {C_DIM}(--roam --wg)    3-Tunnel roaming (H2 -> Proton -> WARP WG 0xC0){C_RESET}");
-        println!("   {C_BOLD}12){C_RESET} Proton over TURN        {C_DIM}(--proton --turn)Relay Proton WireGuard via TURN{C_RESET}");
+        println!("   {C_BOLD} 7){C_RESET} Proton Direct           {C_DIM}(--proton)        Direct Proton VPN WireGuard session{C_RESET}");
+        println!("   {C_BOLD} 8){C_RESET} 2-Tunnel Permanent      {C_DIM}(--h2 --proton)   Permanent chained mode (H2 -> Proton){C_RESET}");
+        println!("   {C_BOLD} 9){C_RESET} 2-Tunnel Roam           {C_DIM}(--h2 --roam)     Chained mode with migration/roaming (H2 -> Proton){C_RESET}");
+        println!("   {C_BOLD}10){C_RESET} 3-Tunnel H3 Roam        {C_DIM}(--roam --h3)     3-Tunnel roaming (H2 -> Proton -> WARP H3){C_RESET}");
+        println!("   {C_BOLD}11){C_RESET} 3-Tunnel WG Roam        {C_DIM}(--roam --wg)     3-Tunnel roaming (H2 -> Proton -> WARP WG 0xC0){C_RESET}");
+        println!("   {C_BOLD}12){C_RESET} Proton over TURN        {C_DIM}(--proton --turn) Relay Proton WireGuard via TURN{C_RESET}");
         println!("   {C_BOLD}13){C_RESET} Custom .conf over TURN  {C_DIM}(--wg-conf --turn)Relay standard .conf WireGuard via TURN{C_RESET}");
         println!();
         println!("  {C_BOLD}{C_BLUE}[Tools & Management]{C_RESET}");
-        println!("   {C_BOLD}14){C_RESET} Scan Endpoints          {C_DIM}(scan)           Scan Cloudflare Anycast endpoints (--all/--h2/--h3/--wg){C_RESET}");
-        println!("   {C_BOLD}15){C_RESET} Accounts & Setup        {C_DIM}(setup)          WARP, Proton, TURN, WS & Connection Settings{C_RESET}");
+        println!("   {C_BOLD}14){C_RESET} Scan Endpoints          {C_DIM}(scan)            Scan Cloudflare Anycast endpoints (--all/--h2/--h3/--wg){C_RESET}");
+        println!("   {C_BOLD}15){C_RESET} Accounts & Setup        {C_DIM}(setup)           WARP, Proton, TURN, WS & Connection Settings{C_RESET}");
         println!("   {C_BOLD} 0){C_RESET} Exit");
         println!();
 
