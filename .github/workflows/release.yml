@@ -12,21 +12,44 @@ permissions:
 jobs:
   build:
     name: Build (${{ matrix.asset_name }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runs_on }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
+            runs_on: ubuntu-latest
             asset_name: warp-lite-linux-x86_64
             archive: tar.gz
             bin: warp-lite
           - target: aarch64-unknown-linux-gnu
+            runs_on: ubuntu-latest
             asset_name: warp-lite-linux-aarch64
             archive: tar.gz
             bin: warp-lite
+          - target: armv7-unknown-linux-gnueabihf
+            runs_on: ubuntu-latest
+            asset_name: warp-lite-linux-armv7
+            archive: tar.gz
+            bin: warp-lite
+          - target: aarch64-apple-darwin
+            runs_on: macos-latest
+            asset_name: warp-lite-macos-arm64
+            archive: tar.gz
+            bin: warp-lite
+          - target: x86_64-apple-darwin
+            runs_on: macos-latest
+            asset_name: warp-lite-macos-x86_64
+            archive: tar.gz
+            bin: warp-lite
           - target: x86_64-pc-windows-gnu
+            runs_on: ubuntu-latest
             asset_name: warp-lite-windows-x86_64
+            archive: zip
+            bin: warp-lite.exe
+          - target: aarch64-pc-windows-msvc
+            runs_on: windows-latest
+            asset_name: warp-lite-windows-arm64
             archive: zip
             bin: warp-lite.exe
 
@@ -34,7 +57,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake clang libclang-dev pkg-config g++
@@ -42,7 +66,20 @@ jobs:
             sudo apt-get install -y mingw-w64 g++-mingw-w64-x86-64 zip nasm
           elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
             sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+          elif [ "${{ matrix.target }}" = "armv7-unknown-linux-gnueabihf" ]; then
+            sudo apt-get install -y gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
           fi
+
+      - name: Install build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          which cmake >/dev/null 2>&1 || brew install cmake
+
+      - name: Install build dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install -y nasm
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -50,6 +87,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release binary
+        shell: bash
         run: |
           case "${{ matrix.target }}" in
             x86_64-unknown-linux-gnu)
@@ -64,12 +102,27 @@ jobs:
               LIBSTDCXX_DIR="$(dirname "$(aarch64-linux-gnu-g++ -print-file-name=libstdc++.a)")"
               RUSTFLAGS="-L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
               ;;
+            armv7-unknown-linux-gnueabihf)
+              export CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc
+              export CXX_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-g++
+              export AR_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-ar
+              export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
+              LIBSTDCXX_DIR="$(dirname "$(arm-linux-gnueabihf-g++ -print-file-name=libstdc++.a)")"
+              RUSTFLAGS="-L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
+              ;;
+            *-apple-darwin)
+              BORING_BSSL_RUST_CPPLIB=c++ cargo build --release --target ${{ matrix.target }}
+              ;;
+            aarch64-pc-windows-msvc)
+              BORING_BSSL_RUST_CPPLIB="" cargo build --release --target ${{ matrix.target }}
+              ;;
             *)
               cargo build --release --target ${{ matrix.target }}
               ;;
           esac
 
-      - name: Package artifact
+      - name: Package artifact (Unix)
+        if: runner.os != 'Windows'
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
@@ -80,6 +133,15 @@ jobs:
           else
             tar -czf "../${{ matrix.asset_name }}.tar.gz" .
           fi
+
+      - name: Package artifact (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" dist\
+          Copy-Item README.md, LICENSE, NOTICE dist\
+          Compress-Archive -Path dist\* -DestinationPath "${{ matrix.asset_name }}.zip" -Force
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
