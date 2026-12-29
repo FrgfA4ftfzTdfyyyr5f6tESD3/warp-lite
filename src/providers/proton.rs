@@ -254,8 +254,7 @@ async fn doh_query(addr: SocketAddr, host: &str, path: &str, rr_type: i64) -> Op
         .ok()?
         .ok()?;
     let mut connector = SslConnector::builder(SslMethod::tls()).ok()?;
-    #[cfg(windows)]
-    crate::register::load_windows_root_certs(&mut connector);
+    crate::register::load_system_root_certs(&mut connector);
     #[cfg(not(windows))]
     let _ = connector.set_default_verify_paths();
     let ssl_cfg = connector.build().configure().ok()?;
@@ -368,8 +367,7 @@ async fn proton_api_request(
             .with_context(|| format!("TCP connect to {addr} failed"))?;
 
         let mut connector = SslConnector::builder(SslMethod::tls())?;
-        #[cfg(windows)]
-        crate::register::load_windows_root_certs(&mut connector);
+        crate::register::load_system_root_certs(&mut connector);
         #[cfg(not(windows))]
         let _ = connector.set_default_verify_paths();
         let ssl_cfg = connector.build().configure()?;

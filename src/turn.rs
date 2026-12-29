@@ -746,8 +746,7 @@ impl TurnTransport {
         let sni = resolve_turn_sni(cfg.sni.as_deref(), host);
         let mut builder = SslConnector::builder(SslMethod::tls())?;
         builder.set_min_proto_version(Some(boring::ssl::SslVersion::TLS1_2))?;
-        #[cfg(windows)]
-        crate::register::load_windows_root_certs(&mut builder);
+        crate::register::load_system_root_certs(&mut builder);
         builder.set_alpn_protos(b"\x09stun.turn")?;
         let connector = builder.build();
         let ssl_cfg = connector.configure()?;

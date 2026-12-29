@@ -408,8 +408,7 @@ async fn connect_api_tls(
         };
 
         let mut connector = SslConnector::builder(SslMethod::tls())?;
-        #[cfg(windows)]
-        load_windows_root_certs(&mut connector);
+        load_system_root_certs(&mut connector);
         #[cfg(not(windows))]
         let _ = connector.set_default_verify_paths();
         let ssl_cfg = connector.build().configure()?;
@@ -599,6 +598,46 @@ fn cf_time_string() -> String {
     let year = y + if month <= 2 { 1 } else { 0 };
 
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Loads trusted root CA certificates from the OS trust store (Windows / Android).
+pub(crate) fn load_system_root_certs(connector: &mut boring::ssl::SslConnectorBuilder) {
+    #[cfg(windows)]
+    load_windows_root_certs(connector);
+    #[cfg(target_os = "android")]
+    load_android_root_certs(connector);
+    #[cfg(not(any(windows, target_os = "android")))]
+    let _ = connector;
+}
+
+/// Loads trusted root CA certificates from Android `/system/etc/security/cacerts` and
+/// `/apex/com.android.conscrypt/cacerts` (cached once per process).
+#[cfg(target_os = "android")]
+fn load_android_root_certs(connector: &mut boring::ssl::SslConnectorBuilder) {
+    static ANDROID_CAS: std::sync::OnceLock<Vec<boring::x509::X509>> = std::sync::OnceLock::new();
+    let certs = ANDROID_CAS.get_or_init(|| {
+        let mut loaded = Vec::new();
+        for dir in [
+            "/apex/com.android.conscrypt/cacerts",
+            "/system/etc/security/cacerts",
+        ] {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if let Ok(bytes) = std::fs::read(entry.path()) {
+                    if let Ok(stack) = boring::x509::X509::stack_from_pem(&bytes) {
+                        loaded.extend(stack);
+                    }
+                }
+            }
+        }
+        loaded
+    });
+    let x509_store = connector.cert_store_mut();
+    for cert in certs {
+        let _ = x509_store.add_cert(cert.clone());
+    }
 }
 
 /// Loads trusted root CA certificates from the Windows `ROOT` store into BoringSSL.

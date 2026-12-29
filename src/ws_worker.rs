@@ -441,6 +441,7 @@ async fn https_get_text(host: &str, path: &str) -> Result<String> {
         .map_err(|_| anyhow!("TCP connect to {host} timed out"))??;
     let mut ssl_builder = SslConnector::builder(SslMethod::tls())?;
     ssl_builder.set_default_verify_paths()?;
+    crate::register::load_system_root_certs(&mut ssl_builder);
     let connector = ssl_builder.build();
     let ssl_cfg = connector.configure()?;
     let mut tls = tokio::time::timeout(
@@ -601,8 +602,7 @@ impl WsSplitRouter {
         );
 
         let mut ssl_builder = SslConnector::builder(SslMethod::tls())?;
-        #[cfg(windows)]
-        crate::register::load_windows_root_certs(&mut ssl_builder);
+        crate::register::load_system_root_certs(&mut ssl_builder);
         ssl_builder.set_alpn_protos(b"\x08http/1.1")?;
         let connector = Arc::new(ssl_builder.build());
 
