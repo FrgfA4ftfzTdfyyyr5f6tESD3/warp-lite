@@ -28,6 +28,7 @@ mod turn;
 mod tun_dev;
 mod util;
 mod wireguard;
+mod ws_worker;
 
 const CONFIG_PATH: &str = "config.json";
 //const MASQUE_SERVER_NAME: &str = "consumer-masque.cloudflareclient.com";
@@ -41,6 +42,15 @@ async fn main() -> Result<()> {
     let Some(args) = cli::handle_cli(CONFIG_PATH).await? else {
         return Ok(());
     };
+    if args
+        .ws_country
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("list"))
+    {
+        ws_worker::print_ws_countries();
+        return Ok(());
+    }
+
     let cover_replay = args
         .cover_file
         .as_deref()
@@ -302,6 +312,42 @@ fn resolve_and_persist_sni(cfg: &mut config::Config, cli_sni: Option<&str>) -> R
         .unwrap_or_else(|| MASQUE_SERVER_NAME.to_string()))
 }
 
+/// Starts `WsSplitRouter` when `--ws` is supplied in `--h2` mode.
+async fn start_ws_router_if_enabled(
+    args: &cli::ConnectArgs,
+    cfg: &config::Config,
+    exclude_h2_ip: IpAddr,
+) -> Result<Option<Arc<ws_worker::WsSplitRouter>>> {
+    if !args.ws {
+        return Ok(None);
+    }
+    let mut vless_cfg = if let Some(ref ws_uri) = args.ws_uri {
+        let parsed = ws_worker::VlessWsConfig::parse(ws_uri)?;
+        ws_worker::save_ws_uri(Path::new(ws_worker::WS_CONFIG_PATH), ws_uri)?;
+        println!("[WS-SPLIT] Saved --ws config to {}", ws_worker::WS_CONFIG_PATH);
+        parsed
+    } else {
+        let saved_uri = ws_worker::load_ws_uri(Path::new(ws_worker::WS_CONFIG_PATH))?;
+        ws_worker::VlessWsConfig::parse(&saved_uri)?
+    };
+    if let Some(ref country) = args.ws_country {
+        vless_cfg.apply_country_override(country)?;
+    }
+    let matcher = match args.ws_domains {
+        Some(ref path) => ws_worker::DomainMatcher::from_file(Path::new(path))?,
+        None => {
+            ws_worker::DomainMatcher::load_or_sync_default(
+                Path::new(ws_worker::DEFAULT_WS_DOMAINS_PATH),
+                args.ws_sync,
+            )
+            .await?
+        }
+    };
+    let tun_v4 = parse_config_ip(&cfg.ipv4, "ipv4")?;
+    let router = ws_worker::WsSplitRouter::start(vless_cfg, matcher, tun_v4, exclude_h2_ip).await?;
+    Ok(Some(router))
+}
+
 /// Runs the MASQUE tunnel over TCP/BoringSSL and HTTP/2.
 async fn run_h2_mode(
     remote_addr: SocketAddr,
@@ -351,14 +397,21 @@ async fn run_h2_mode(
             let _route_guard =
                 route::RouteGuard::apply_with_fw("warp0", ep.ip(), &cfg.exclude_ips, Some(0))
                     .map_err(|err| anyhow!("failed to configure routes: {err}"))?;
+            let ws_router = start_ws_router_if_enabled(args, cfg, ep.ip()).await?;
             let tun_bridge = Arc::clone(&tun);
             let tx_to_h2 = verified.tx_to_h2;
             let rx_from_h2 = verified.rx_from_h2;
             let mut h2_task = verified.h2_task;
             let bridge_task = tokio::spawn(async move {
-                if let Err(err) =
-                    bridge::run_tunnel_bridge_with_mtu(tun_bridge, "H2/TCP", mtu, tx_to_h2, rx_from_h2)
-                        .await
+                if let Err(err) = bridge::run_tunnel_bridge_with_mtu_and_ws(
+                    tun_bridge,
+                    "H2/TCP",
+                    mtu,
+                    tx_to_h2,
+                    rx_from_h2,
+                    ws_router,
+                )
+                .await
                 {
                     eprintln!("[BRIDGE] exited with error: {err}");
                 }
@@ -460,12 +513,19 @@ async fn run_h2_mode(
     let _route_guard =
         route::RouteGuard::apply_with_fw("warp0", connected_addr.ip(), &cfg.exclude_ips, Some(0))
             .map_err(|err| anyhow!("failed to configure routes: {err}"))?;
+    let ws_router = start_ws_router_if_enabled(args, cfg, connected_addr.ip()).await?;
 
     let tun_bridge = Arc::clone(&tun);
     tokio::spawn(async move {
-        if let Err(err) =
-            bridge::run_tunnel_bridge_with_mtu(tun_bridge, "H2/TCP", mtu, tx_to_h2, rx_from_h2)
-                .await
+        if let Err(err) = bridge::run_tunnel_bridge_with_mtu_and_ws(
+            tun_bridge,
+            "H2/TCP",
+            mtu,
+            tx_to_h2,
+            rx_from_h2,
+            ws_router,
+        )
+        .await
         {
             eprintln!("[BRIDGE] exited with error: {err}");
         }

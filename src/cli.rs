@@ -39,6 +39,10 @@ Options (connect):
       --roam                       Enable migration/roaming in chained modes (without it: permanent)
       --sni <HOSTNAME>             Set and persist custom TLS SNI hostname
       --h2-verify                  Verify H2 stability (20 packets) across Cloudflare SNIs before use
+      --ws [VLESS_OR_TROJAN_URI]   (--h2 only) Route matching domains via Worker WebSocket (saves/loads ws.json)
+      --ws-country <CODE|list>     Override --ws resolver with country ProxyIP domain (e.g. us, nl, gb, tw)
+      --ws-domains <PATH>          Domain list file for --ws (default: auto-sync ws_domains.txt from doctor-dns)
+      --ws-sync                    Re-download ws_domains.txt from doctor-dns GitHub/jsDelivr
       --cover-file <PATH>          Replay Protocol 19 (.hex/.bin) cover on direct UDP
       --mtu <576..=9000>           Set TUN interface MTU
   -h, --help                       Print help
@@ -90,6 +94,11 @@ pub struct ConnectArgs {
     pub h3: bool,
     pub h2_verify: bool,
     pub sni: Option<String>,
+    pub ws: bool,
+    pub ws_uri: Option<String>,
+    pub ws_country: Option<String>,
+    pub ws_domains: Option<String>,
+    pub ws_sync: bool,
     pub cover_file: Option<String>,
     pub mtu: Option<u16>,
 }
@@ -134,6 +143,11 @@ impl Default for ConnectArgs {
             roam: false,
             h2_verify: false,
             sni: None,
+            ws: false,
+            ws_uri: None,
+            ws_country: None,
+            ws_domains: None,
+            ws_sync: false,
             cover_file: None,
             mtu: None,
         }
@@ -364,6 +378,28 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
             "--sni" => {
                 out.sni = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
             }
+            "--ws" => {
+                out.ws = true;
+                if let Some(v) = inline_val {
+                    out.ws_uri = Some(v.to_string());
+                } else if let Some(next) = raw.get(idx + 1) {
+                    if !next.starts_with('-') {
+                        out.ws_uri = Some(next.clone());
+                        idx += 1;
+                    }
+                }
+            }
+            "--ws-country" => {
+                out.ws = true;
+                out.ws_country = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+            }
+            "--ws-domains" => {
+                out.ws_domains = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
+            }
+            "--ws-sync" => {
+                out.ws = true;
+                out.ws_sync = true;
+            }
             "--cover-file" => {
                 out.cover_file = Some(next_arg_value(&raw, &mut idx, inline_val, flag)?);
             }
@@ -385,7 +421,13 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
     if out.ipv4 && out.ipv6 {
         bail!("cannot combine -4/--ipv4 with -6/--ipv6");
     }
-    if !out.h3
+    let ws_list_only = out
+        .ws_country
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("list"));
+
+    if !ws_list_only
+        && !out.h3
         && !out.h2
         && !out.wg
         && !out.wg_legacy
@@ -401,6 +443,22 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
         }
         if out.h2 || out.h3 || out.wg || out.wg_legacy || out.roam {
             bail!("--turn cannot be combined with WARP or chained modes (--h2, --h3, --wg, --wg-legacy, --roam)");
+        }
+    }
+
+    if !ws_list_only && (out.ws || out.ws_domains.is_some() || out.ws_country.is_some()) {
+        if !out.ws {
+            bail!("--ws-domains requires --ws");
+        }
+        if !out.h2 || out.proton || out.wg_conf.is_some() || out.h3 || out.wg || out.wg_legacy || out.roam {
+            bail!("--ws split-tunneling is only supported in standalone `--h2` mode");
+        }
+        if let Some(ref cc) = out.ws_country {
+            if crate::ws_worker::ws_country_proxyip(cc).is_none() {
+                bail!(
+                    "unknown --ws-country '{cc}' (run `--ws-country list` to see supported codes)"
+                );
+            }
         }
     }
 
@@ -763,6 +821,45 @@ mod tests {
                 ..
             })
         ));
+        // --ws validation: only allowed with standalone --h2
+        assert!(parse_cli_args_from(&s(&["connect", "--h3", "--ws", "vless://11111111-1111-1111-1111-111111111111@w.example.com:443?type=ws"])).is_err());
+        assert!(parse_cli_args_from(&s(&["connect", "--h2", "--ws-domains", "d.txt"])).is_err());
+        assert!(matches!(
+            parse_cli_args_from(&s(&[
+                "connect",
+                "--h2",
+                "--ws",
+                "vless://11111111-1111-1111-1111-111111111111@w.example.com:443?type=ws",
+                "--ws-domains",
+                "domains.txt"
+            ]))
+            .unwrap(),
+            ParsedCommand::Connect(ConnectArgs {
+                h2: true,
+                ws: true,
+                ws_uri: Some(_),
+                ws_domains: Some(ref d),
+                ..
+            }) if d == "domains.txt"
+        ));
+        assert!(matches!(
+            parse_cli_args_from(&s(&["connect", "--h2", "--ws", "--ws-country", "us"])).unwrap(),
+            ParsedCommand::Connect(ConnectArgs {
+                h2: true,
+                ws: true,
+                ws_uri: None,
+                ws_country: Some(ref cc),
+                ..
+            }) if cc == "us"
+        ));
+        assert!(matches!(
+            parse_cli_args_from(&s(&["connect", "--ws-country", "list"])).unwrap(),
+            ParsedCommand::Connect(ConnectArgs {
+                ws_country: Some(ref cc),
+                ..
+            }) if cc == "list"
+        ));
+        assert!(parse_cli_args_from(&s(&["connect", "--h2", "--ws-country", "fl"])).is_err());
         assert!(matches!(
             parse_cli_args_from(&s(&[
                 "connect",

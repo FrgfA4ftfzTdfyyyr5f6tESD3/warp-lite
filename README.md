@@ -86,7 +86,8 @@ warp-lite connect <PROTOCOL_FLAG> [OPTIONS]
 - `--turn [HOST:PORT]` (`--turn-proto`, `--turn-port`, `--turn-user`, `--turn-pass`, `--turn-realm`, `--turn-sni`, `--turn-save`) — Relay non-WARP WireGuard (`--proton` or `--wg-conf`) through a TURN server. Pass `--turn-save` once to store credentials in `turn.json`, then run `--turn` without arguments on subsequent connects (use `-6` with `--proton --turn` to select dual-stack `4+6` Proton servers, or `-4` for IPv4-only; Cloudflare TURN blocks Cloudflare WARP endpoints)
 - `--roam` — Enable migration/roaming in chained modes (without `--roam`, chains stay permanent)
 - `--sni <HOST>` — Set and persist custom TLS SNI in `config.json`
-- `--h2-verify` — Verify H2 stability (32 large packets, ~5.6s) across Cloudflare-backed SNIs before chaining/bridging
+- `--h2-verify` — Verify H2 stability across Cloudflare SNIs before chaining/bridging
+- `--ws <URI>` / `--ws-domains <PATH>` — (`--h2` only) Transparent Shecan-style split-tunneling for sanctioned domains via a Cloudflare Worker (`edgetunnel` `vless://` or `trojan://` over WebSocket + TLS inside H2; auto-creates `ws_domains.txt` when `--ws-domains` is omitted)
 - `--cover-file <PATH>` — Replay Protocol 19 `.hex` / `.bin` cover traffic on direct UDP
 - `--mtu <576..=9000>` — Override TUN MTU (default `1280`)
 - `--no-pq` — Disable Post-Quantum TLS key exchange (`X25519MLKEM768`)
@@ -100,6 +101,7 @@ warp-lite connect <PROTOCOL_FLAG> [OPTIONS]
 # 2) Direct WARP modes
 .\warp-lite.exe connect --h3
 .\warp-lite.exe connect --h2
+.\warp-lite.exe connect --h2 --ws "vless://<UUID>@<WORKER_HOST>:443?type=ws&security=tls&sni=<WORKER_HOST>&host=<WORKER_HOST>&path=%2F%3Fed%3D2048" --ws-domains .\domains.txt
 .\warp-lite.exe connect --wg
 
 # 3) Proton setup (one-time login & sync, then offline)

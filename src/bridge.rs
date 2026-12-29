@@ -8,12 +8,26 @@ use crate::datagram;
 use crate::icmp;
 
 /// Runs the bidirectional async bridge between the TUN device and the transport channels with a custom MTU.
+#[allow(dead_code)]
 pub async fn run_tunnel_bridge_with_mtu(
     tun: Arc<AsyncDevice>,
     transport_label: &str,
     mtu: u16,
     tx_to_quic: mpsc::Sender<Vec<u8>>,
+    rx_from_quic: mpsc::Receiver<Vec<u8>>,
+) -> Result<()> {
+    run_tunnel_bridge_with_mtu_and_ws(tun, transport_label, mtu, tx_to_quic, rx_from_quic, None).await
+}
+
+/// Runs the bidirectional TUN <-> transport bridge, optionally intercepting DNS + Virtual-IP TCP
+/// for Shecan-style WebSocket Worker (`edgetunnel`) split-tunneling in `--h2` mode.
+pub async fn run_tunnel_bridge_with_mtu_and_ws(
+    tun: Arc<AsyncDevice>,
+    transport_label: &str,
+    mtu: u16,
+    tx_to_quic: mpsc::Sender<Vec<u8>>,
     mut rx_from_quic: mpsc::Receiver<Vec<u8>>,
+    ws_router: Option<Arc<crate::ws_worker::WsSplitRouter>>,
 ) -> Result<()> {
     let buf_len = usize::from(mtu).saturating_add(256).max(2048);
     let mut tun_buf = vec![0u8; buf_len];
@@ -34,6 +48,17 @@ pub async fn run_tunnel_bridge_with_mtu(
                                 let _ = tun.send(&icmp_resp).await;
                             }
                             continue;
+                        }
+
+                        if let Some(ref router) = ws_router {
+                            match router.intercept_tun_packet(ip_pkt) {
+                                crate::ws_worker::WsPacketAction::ForwardToH2 => {}
+                                crate::ws_worker::WsPacketAction::Drop => continue,
+                                crate::ws_worker::WsPacketAction::InjectToTun(pkt) => {
+                                    let _ = tun.send(&pkt).await;
+                                    continue;
+                                }
+                            }
                         }
 
                         if tx_to_quic.send(datagram::wrap_context_only(ip_pkt)).await.is_err() {
