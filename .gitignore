@@ -1,6 +1,8 @@
 /target
 config.json
 turn.json
+endpoints.json
+ws.json
 *.conf
 *.pem
 *.exe

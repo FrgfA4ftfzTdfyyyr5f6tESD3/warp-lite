@@ -77,11 +77,14 @@ impl RouteGuard {
         _fw_delay_secs: Option<u64>,
     ) -> Result<Self, String> {
         let (gw_v4, gw_v6) = detect_default_gateways()?;
-        println!(
-            "[ROUTE] Linux gateways: v4={:?}, v6={:?}",
-            gw_v4.as_ref().map(|g| format!("{}@{}", g.via.as_deref().unwrap_or("link"), g.dev)),
-            gw_v6.as_ref().map(|g| format!("{}@{}", g.via.as_deref().unwrap_or("link"), g.dev)),
-        );
+        let clean = crate::ui::is_clean_mode();
+        if !clean {
+            println!(
+                "[ROUTE] Linux gateways: v4={:?}, v6={:?}",
+                gw_v4.as_ref().map(|g| format!("{}@{}", g.via.as_deref().unwrap_or("link"), g.dev)),
+                gw_v6.as_ref().map(|g| format!("{}@{}", g.via.as_deref().unwrap_or("link"), g.dev)),
+            );
+        }
 
         run_ip(&["link", "set", "dev", tun_name, "up"])?;
 
@@ -111,26 +114,38 @@ impl RouteGuard {
             if cidr.contains(':') {
                 if let Some(ref g6) = gw_v6 {
                     guard.add_route("-6", &cidr, g6.via.as_deref(), &g6.dev, g6.onlink)?;
-                    println!("[ROUTE] + OK  | Bypass IPv6 {cidr}");
+                    if !clean {
+                        println!("[ROUTE] + OK  | Bypass IPv6 {cidr}");
+                    }
                 }
             } else if let Some(ref g4) = gw_v4 {
                 guard.add_route("-4", &cidr, g4.via.as_deref(), &g4.dev, g4.onlink)?;
-                println!("[ROUTE] + OK  | Bypass IPv4 {cidr}");
+                if !clean {
+                    println!("[ROUTE] + OK  | Bypass IPv4 {cidr}");
+                }
             }
         }
 
         // 2. Split-default routes into the TUN interface (0/1 + 128/1).
         if enable_v4 && gw_v4.is_some() {
             guard.add_route("-4", "0.0.0.0/1", None, tun_name, false)?;
-            println!("[ROUTE] + OK  | IPv4 route 0.0.0.0/1 -> {tun_name}");
+            if !clean {
+                println!("[ROUTE] + OK  | IPv4 route 0.0.0.0/1 -> {tun_name}");
+            }
             guard.add_route("-4", "128.0.0.0/1", None, tun_name, false)?;
-            println!("[ROUTE] + OK  | IPv4 route 128.0.0.0/1 -> {tun_name}");
+            if !clean {
+                println!("[ROUTE] + OK  | IPv4 route 128.0.0.0/1 -> {tun_name}");
+            }
         }
         if enable_v6 && gw_v6.is_some() {
             guard.add_route("-6", "::/1", None, tun_name, false)?;
-            println!("[ROUTE] + OK  | IPv6 route ::/1 -> {tun_name}");
+            if !clean {
+                println!("[ROUTE] + OK  | IPv6 route ::/1 -> {tun_name}");
+            }
             guard.add_route("-6", "8000::/1", None, tun_name, false)?;
-            println!("[ROUTE] + OK  | IPv6 route 8000::/1 -> {tun_name}");
+            if !clean {
+                println!("[ROUTE] + OK  | IPv6 route 8000::/1 -> {tun_name}");
+            }
         }
 
         // 3. Configure DNS (prefer systemd-resolved when /etc/resolv.conf is not foreign; fallback to /etc/resolv.conf).
@@ -144,10 +159,14 @@ impl RouteGuard {
         if !all_dns.is_empty() {
             if is_systemd_resolved_active() && configure_resolvectl(tun_name, &all_dns).is_ok() {
                 guard.used_resolvectl = true;
-                println!("[ROUTE] + OK  | DNS via systemd-resolved on {tun_name} ({})", all_dns.join(", "));
+                if !clean {
+                    println!("[ROUTE] + OK  | DNS via systemd-resolved on {tun_name} ({})", all_dns.join(", "));
+                }
             } else if let Ok(backup) = write_resolv_conf(Path::new("/etc/resolv.conf"), &all_dns) {
                 guard.resolv_backup = Some((PathBuf::from("/etc/resolv.conf"), backup));
-                println!("[ROUTE] + OK  | DNS via /etc/resolv.conf ({})", all_dns.join(", "));
+                if !clean {
+                    println!("[ROUTE] + OK  | DNS via /etc/resolv.conf ({})", all_dns.join(", "));
+                }
             } else {
                 eprintln!("[ROUTE] ! WARN | Could not configure Linux DNS automatically");
             }
@@ -188,7 +207,10 @@ impl RouteGuard {
 
 impl Drop for RouteGuard {
     fn drop(&mut self) {
-        println!("[ROUTE] Cleaning up Linux routes and DNS...");
+        let clean = crate::ui::is_clean_mode();
+        if !clean {
+            println!("[ROUTE] Cleaning up Linux routes and DNS...");
+        }
         for r in self.routes.iter().rev() {
             let mut args = vec![r.family, "route", "del", r.cidr.as_str()];
             if let Some(ref gw) = r.via {
@@ -201,18 +223,26 @@ impl Drop for RouteGuard {
                 args.push("onlink");
             }
             let _ = run_ip(&args);
-            println!("[ROUTE] - OK  | {} route {} -> {}", r.family, r.cidr, r.dev);
+            if !clean {
+                println!("[ROUTE] - OK  | {} route {} -> {}", r.family, r.cidr, r.dev);
+            }
         }
         if self.used_resolvectl {
             let _ = Command::new("resolvectl").args(["revert", &self.tun_name]).status();
             let _ = Command::new("resolvectl").arg("flush-caches").status();
-            println!("[ROUTE] - OK  | Reverted systemd-resolved on {}", self.tun_name);
+            if !clean {
+                println!("[ROUTE] - OK  | Reverted systemd-resolved on {}", self.tun_name);
+            }
         }
         if let Some((ref path, ref orig)) = self.resolv_backup {
             let _ = std::fs::write(path, orig);
-            println!("[ROUTE] - OK  | Restored {}", path.display());
+            if !clean {
+                println!("[ROUTE] - OK  | Restored {}", path.display());
+            }
         }
-        println!("[ROUTE] Cleanup complete.");
+        if !clean {
+            println!("[ROUTE] Cleanup complete.");
+        }
     }
 }
 

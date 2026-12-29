@@ -761,7 +761,7 @@ impl WsSplitRouter {
                 let mut guard = self.state.lock().unwrap();
                 let is_new = !guard.domain_to_vip.contains_key(&qname.trim_end_matches('.').to_ascii_lowercase());
                 let vip = guard.alloc_vip(&qname);
-                if is_new {
+                if is_new && !crate::ui::is_clean_mode() {
                     println!("[WS-SPLIT] DNS {qname} -> {vip}");
                 }
                 Some(vip)
@@ -839,7 +839,9 @@ async fn handle_accepted_tcp(
         .or(domain_opt)
         .ok_or_else(|| anyhow!("unknown destination domain for virtual IP {vip}"))?;
 
-    println!("[WS-SPLIT] Tunneling {target_host}:{orig_dport} via {}:{}", cfg.server_host, cfg.server_port);
+    if !crate::ui::is_clean_mode() {
+        println!("[WS-SPLIT] Tunneling {target_host}:{orig_dport} via {}:{}", cfg.server_host, cfg.server_port);
+    }
     let tls = connect_worker_with_failover(&cfg, &connector, &state, exclude_h2_ip).await?;
     pump_vless_ws_connection(local_stream, &cfg, tls, &target_host, orig_dport).await
 }

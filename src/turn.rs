@@ -4,6 +4,7 @@ use boring::hash::{hash, MessageDigest};
 use boring::rand::rand_bytes;
 use boring::ssl::{SslConnector, SslMethod};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -20,10 +21,14 @@ const STUN_ALLOCATE_REQ: u16 = 0x0003;
 const STUN_ALLOCATE_RESP: u16 = 0x0103;
 const STUN_ALLOCATE_ERR: u16 = 0x0113;
 const STUN_REFRESH_REQ: u16 = 0x0004;
+const STUN_REFRESH_RESP: u16 = 0x0104;
 const STUN_CREATE_PERM_REQ: u16 = 0x0008;
+const STUN_CREATE_PERM_RESP: u16 = 0x0108;
 const STUN_CREATE_PERM_ERR: u16 = 0x0118;
 const STUN_CHANNEL_BIND_REQ: u16 = 0x0009;
+const STUN_CHANNEL_BIND_RESP: u16 = 0x0109;
 const STUN_CHANNEL_BIND_ERR: u16 = 0x0119;
+const STUN_SEND_INDICATION: u16 = 0x0016;
 const STUN_DATA_INDICATION: u16 = 0x0017;
 
 const ATTR_USERNAME: u16 = 0x0006;
@@ -37,6 +42,8 @@ const ATTR_REALM: u16 = 0x0014;
 const ATTR_NONCE: u16 = 0x0015;
 const ATTR_XOR_RELAYED_ADDRESS: u16 = 0x0016;
 const ATTR_REQUESTED_TRANSPORT: u16 = 0x0019;
+const ATTR_FINGERPRINT: u16 = 0x8028;
+const FINGERPRINT_XOR_VALUE: u32 = 0x5354_554e;
 
 const TURN_DEFAULT_LIFETIME_SECS: u32 = 600;
 const TURN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -228,9 +235,20 @@ impl Drop for TurnRelay {
     }
 }
 
+struct PreparedTurn {
+    server_addr: SocketAddr,
+    transport: TurnTransport,
+    relayed_addr: SocketAddr,
+    realm: String,
+    nonce: String,
+    lifetime: u32,
+}
+
 impl TurnRelay {
-    /// Connects to the TURN server, allocates an IPv4 UDP relay, binds channel `0x4000`
-    /// to `peer_addr`, and spawns the background relay + refresh task.
+    /// Connects to the TURN server using a parallel Happy Eyeballs race across resolved
+    /// candidates (preferred IP family first, fallback family second), allocates an IPv4
+    /// UDP relay, binds channel `0x4000` to `peer_addr`, and spawns the background
+    /// relay + refresh task.
     pub async fn connect(cfg: &TurnConfig, peer_addr: SocketAddr) -> Result<Self> {
         if !peer_addr.is_ipv4() {
             bail!(
@@ -239,174 +257,42 @@ impl TurnRelay {
         }
 
         let (host, port) = split_host_port(&cfg.server, default_turn_port(cfg.proto))?;
-        let server_addr = resolve_turn_server(&host, port, cfg.proto).await?;
-        let server_ip = server_addr.ip();
-
-        let mut transport = TurnTransport::connect(server_addr, &host, cfg).await?;
-        let is_stream = transport.is_stream();
-
-        let mut realm = cfg.realm.clone().unwrap_or_default();
-        let mut nonce = String::new();
-
-        // Step 1: Initial Allocate to obtain REALM and NONCE if not already known.
-        let mut tx_id = random_tx_id();
-        let init_req = build_stun_request(
-            STUN_ALLOCATE_REQ,
-            tx_id,
-            &[(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0])],
-            None,
-        )?;
-        let first_resp = perform_stun_transaction(
-            &mut transport,
-            &init_req,
-            tx_id,
-            is_stream,
-            TURN_HANDSHAKE_TIMEOUT,
-        )
-        .await
-        .context("TURN Allocate failed waiting for server challenge")?;
-
-        let mut relayed_addr: Option<SocketAddr> = None;
-        let mut lifetime: u32 = TURN_DEFAULT_LIFETIME_SECS;
-
-        match first_resp.msg_type {
-            STUN_ALLOCATE_RESP => {
-                relayed_addr = first_resp.relayed_addr;
-                if let Some(lt) = first_resp.lifetime {
-                    lifetime = lt;
-                }
-            }
-            STUN_ALLOCATE_ERR => {
-                let code = first_resp.error_code.unwrap_or(0);
-                if code != 401 && code != 438 {
-                    bail!(
-                        "TURN Allocate rejected with error {code}: {}",
-                        first_resp.error_reason.as_deref().unwrap_or("unknown")
-                    );
-                }
-                if let Some(r) = first_resp.realm {
-                    realm = r;
-                }
-                if let Some(n) = first_resp.nonce {
-                    nonce = n;
-                }
-            }
-            other => bail!("unexpected STUN response type 0x{other:04x} during Allocate"),
+        if cfg.proto.is_stream()
+            && !cfg.proto.is_tls()
+            && port == 443
+            && host.eq_ignore_ascii_case("turn.cloudflare.com")
+        {
+            println!(
+                "[TURN] Warning: Cloudflare TURN over TCP listens on ports 3478/80 (port 443 is TLS/UDP only)"
+            );
         }
 
-        // Step 2: Authenticated Allocate.
-        if relayed_addr.is_none() {
-            if cfg.username.is_empty() || cfg.password.is_empty() {
-                bail!("TURN server requires authentication (missing TurnUsername / TurnPassword)");
-            }
-            tx_id = random_tx_id();
-            let auth = TurnAuth {
-                username: &cfg.username,
-                realm: &realm,
-                nonce: &nonce,
-                password: &cfg.password,
-            };
-            let auth_req = build_stun_request(
-                STUN_ALLOCATE_REQ,
-                tx_id,
-                &[(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0])],
-                Some(&auth),
-            )?;
-            let resp = perform_stun_transaction(
-                &mut transport,
-                &auth_req,
-                tx_id,
-                is_stream,
-                TURN_HANDSHAKE_TIMEOUT,
-            )
-            .await
-            .context("TURN authenticated Allocate failed")?;
-            match resp.msg_type {
-                STUN_ALLOCATE_RESP => {
-                    relayed_addr = resp.relayed_addr;
-                    if let Some(lt) = resp.lifetime {
-                        lifetime = lt;
-                    }
-                }
-                STUN_ALLOCATE_ERR => {
-                    let code = resp.error_code.unwrap_or(0);
-                    bail!(
-                        "TURN Allocate auth failed (error {code}: {})",
-                        resp.error_reason.as_deref().unwrap_or("unauthorized")
+        let (preferred, fallback) = resolve_turn_candidates(&host, port, cfg.proto).await?;
+        let prepared = if !preferred.is_empty() {
+            match Self::race_turn_pool(cfg, peer_addr, &host, &preferred).await {
+                Ok(p) => p,
+                Err(err) if !fallback.is_empty() => {
+                    println!(
+                        "[TURN] Preferred pool failed ({err:#}); racing fallback endpoints ..."
                     );
+                    Self::race_turn_pool(cfg, peer_addr, &host, &fallback).await?
                 }
-                other => bail!("unexpected STUN response 0x{other:04x} to authenticated Allocate"),
+                Err(err) => return Err(err),
             }
-        }
-
-        let relayed_addr = relayed_addr.unwrap_or_else(|| SocketAddr::new(server_ip, 0));
-        println!("[TURN] Allocated relay {relayed_addr} via {} ({server_ip})", cfg.proto.label());
-
-        // Step 3: CreatePermission + ChannelBind (0x4000) for WireGuard peer.
-        let auth = if !cfg.username.is_empty() {
-            Some(TurnAuth {
-                username: &cfg.username,
-                realm: &realm,
-                nonce: &nonce,
-                password: &cfg.password,
-            })
         } else {
-            None
+            Self::race_turn_pool(cfg, peer_addr, &host, &fallback).await?
         };
 
-        tx_id = random_tx_id();
-        let perm_req = build_stun_request(
-            STUN_CREATE_PERM_REQ,
-            tx_id,
-            &[(ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer_addr, tx_id))],
-            auth.as_ref(),
-        )?;
-        let perm_resp = perform_stun_transaction(
-            &mut transport,
-            &perm_req,
-            tx_id,
-            is_stream,
-            TURN_HANDSHAKE_TIMEOUT,
-        )
-        .await
-        .context("TURN CreatePermission failed")?;
-        if perm_resp.msg_type == STUN_CREATE_PERM_ERR {
-            let code = perm_resp.error_code.unwrap_or(0);
-            bail!(
-                "TURN CreatePermission for {peer_addr} failed (error {code}: {})",
-                perm_resp.error_reason.as_deref().unwrap_or("forbidden")
-            );
-        }
-
-        tx_id = random_tx_id();
-        let mut ch_attr = Vec::with_capacity(4);
-        ch_attr.extend_from_slice(&TURN_CHANNEL_WG.to_be_bytes());
-        ch_attr.extend_from_slice(&[0, 0]);
-        let bind_req = build_stun_request(
-            STUN_CHANNEL_BIND_REQ,
-            tx_id,
-            &[
-                (ATTR_CHANNEL_NUMBER, ch_attr),
-                (ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer_addr, tx_id)),
-            ],
-            auth.as_ref(),
-        )?;
-        let bind_resp = perform_stun_transaction(
-            &mut transport,
-            &bind_req,
-            tx_id,
-            is_stream,
-            TURN_HANDSHAKE_TIMEOUT,
-        )
-        .await
-        .context("TURN ChannelBind failed")?;
-        if bind_resp.msg_type == STUN_CHANNEL_BIND_ERR {
-            let code = bind_resp.error_code.unwrap_or(0);
-            bail!(
-                "TURN ChannelBind for {peer_addr} failed (error {code}: {})",
-                bind_resp.error_reason.as_deref().unwrap_or("failed")
-            );
-        }
+        let server_ip = prepared.server_addr.ip();
+        println!(
+            "[TURN] Allocated relay {} via {} ({server_ip})",
+            prepared.relayed_addr,
+            cfg.proto.label()
+        );
+        let realm = prepared.realm;
+        let nonce = prepared.nonce;
+        let lifetime = prepared.lifetime;
+        let transport = prepared.transport;
 
         let (tx_to_turn, mut rx_out) = mpsc::channel::<Vec<u8>>(1024);
         let (tx_in, rx_from_turn) = mpsc::channel::<Vec<u8>>(1024);
@@ -414,8 +300,11 @@ impl TurnRelay {
         let refresh_secs = u64::from((lifetime / 2).clamp(30, 240));
         let username = cfg.username.clone();
         let password = cfg.password.clone();
-        let auth_state = Arc::new(Mutex::new((realm, nonce)));
+        let auth_state = Arc::new(Mutex::new((realm, nonce, lifetime)));
         let auth_rx = Arc::clone(&auth_state);
+        let channel_bound = Arc::new(AtomicBool::new(true));
+        let bound_rx = Arc::clone(&channel_bound);
+        let bound_tx = Arc::clone(&channel_bound);
         let stale_nonce_notify = Arc::new(Notify::new());
         let stale_rx = Arc::clone(&stale_nonce_notify);
         let (mut reader, mut writer) = transport.into_split();
@@ -424,9 +313,22 @@ impl TurnRelay {
             loop {
                 match reader.recv_frame().await {
                     Ok(frame) => {
-                        if let Some(wg_pkt) = unwrap_turn_rx_frame(&frame) {
+                        if let Some(wg_pkt) = unwrap_turn_rx_frame(&frame, Some(peer_addr)) {
                             let _ = tx_in.try_send(wg_pkt);
                         } else if let Ok(msg) = parse_stun_message(&frame) {
+                            if msg.has_fingerprint && !msg.fingerprint_ok {
+                                continue;
+                            }
+                            if msg.msg_type == STUN_CHANNEL_BIND_RESP {
+                                bound_rx.store(true, Ordering::Relaxed);
+                            }
+                            if msg.msg_type == STUN_REFRESH_RESP {
+                                if let Some(lt) = msg.lifetime {
+                                    if lt > 0 {
+                                        auth_rx.lock().await.2 = lt;
+                                    }
+                                }
+                            }
                             if msg.nonce.is_some() || msg.realm.is_some() {
                                 let mut guard = auth_rx.lock().await;
                                 if let Some(new_realm) = msg.realm {
@@ -437,6 +339,7 @@ impl TurnRelay {
                                 }
                             }
                             if msg.error_code == Some(438) {
+                                bound_rx.store(false, Ordering::Relaxed);
                                 stale_rx.notify_one();
                             }
                         }
@@ -459,7 +362,11 @@ impl TurnRelay {
                 tokio::select! {
                     maybe_out = rx_out.recv() => {
                         let Some(wg_pkt) = maybe_out else { break; };
-                        let frame = encode_channel_data(TURN_CHANNEL_WG, &wg_pkt, is_stream);
+                        let frame = if bound_tx.load(Ordering::Relaxed) {
+                            encode_channel_data(TURN_CHANNEL_WG, &wg_pkt, true)
+                        } else {
+                            build_send_indication(peer_addr, &wg_pkt)
+                        };
                         if let Err(err) = writer.send_frame(&frame).await {
                             eprintln!("[TURN] send error: {err}");
                             break;
@@ -511,6 +418,285 @@ impl TurnRelay {
             .map_err(|_| anyhow!("TURN relay TX channel closed"))
     }
 
+    async fn race_turn_pool(
+        cfg: &TurnConfig,
+        peer_addr: SocketAddr,
+        host: &str,
+        pool: &[SocketAddr],
+    ) -> Result<PreparedTurn> {
+        if pool.len() == 1 {
+            return Self::handshake_candidate(cfg.clone(), peer_addr, host.to_string(), pool[0])
+                .await;
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for &addr in pool.iter().take(8) {
+            let cfg_c = cfg.clone();
+            let host_c = host.to_string();
+            set.spawn(async move { Self::handshake_candidate(cfg_c, peer_addr, host_c, addr).await });
+        }
+        let mut last_err = None;
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok(Ok(prepared)) => {
+                    set.abort_all();
+                    return Ok(prepared);
+                }
+                Ok(Err(err)) => last_err = Some(err),
+                Err(join_err) => last_err = Some(anyhow!("TURN race task failed: {join_err}")),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("all TURN candidates failed")))
+    }
+
+    async fn handshake_candidate(
+        cfg: TurnConfig,
+        peer_addr: SocketAddr,
+        host: String,
+        server_addr: SocketAddr,
+    ) -> Result<PreparedTurn> {
+        let cfg = &cfg;
+        let server_ip = server_addr.ip();
+
+        let mut transport = TurnTransport::connect(server_addr, &host, cfg).await?;
+        let is_stream = transport.is_stream();
+
+        let mut realm = cfg.realm.clone().unwrap_or_default();
+        let mut nonce = String::new();
+
+        let mut relayed_addr: Option<SocketAddr> = None;
+        let mut lifetime: u32 = TURN_DEFAULT_LIFETIME_SECS;
+
+        // Step 1 & 2: Allocate with up to 3 auth/stale-nonce (401/438) attempts,
+        // matching rtc-turn MAX_RETRY_ATTEMPTS = 3.
+        for attempt in 0..3u8 {
+            let tx_id = random_tx_id();
+            let (req, integrity_key) = if attempt == 0
+                && (cfg.username.is_empty() || realm.is_empty() || nonce.is_empty())
+            {
+                (
+                    build_stun_request(
+                        STUN_ALLOCATE_REQ,
+                        tx_id,
+                        &[(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0])],
+                        None,
+                    )?,
+                    None,
+                )
+            } else {
+                if cfg.username.is_empty() || cfg.password.is_empty() {
+                    bail!("TURN server requires authentication (missing TurnUsername / TurnPassword)");
+                }
+                let auth = TurnAuth {
+                    username: &cfg.username,
+                    realm: &realm,
+                    nonce: &nonce,
+                    password: &cfg.password,
+                };
+                let key = compute_long_term_key(auth.username, auth.realm, auth.password)?;
+                (
+                    build_stun_request(
+                        STUN_ALLOCATE_REQ,
+                        tx_id,
+                        &[(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0])],
+                        Some(&auth),
+                    )?,
+                    Some(key),
+                )
+            };
+
+            let resp = perform_stun_transaction(
+                &mut transport,
+                &req,
+                STUN_ALLOCATE_REQ,
+                tx_id,
+                integrity_key.as_deref(),
+                is_stream,
+                TURN_HANDSHAKE_TIMEOUT,
+            )
+            .await
+            .context("TURN Allocate failed")?;
+
+            match resp.msg_type {
+                STUN_ALLOCATE_RESP => {
+                    if resp.lifetime == Some(0) {
+                        bail!("TURN Allocate returned invalid LIFETIME=0");
+                    }
+                    relayed_addr = resp.relayed_addr;
+                    if let Some(lt) = resp.lifetime {
+                        lifetime = lt;
+                    }
+                    break;
+                }
+                STUN_ALLOCATE_ERR => {
+                    let code = resp.error_code.unwrap_or(0);
+                    if (code == 401 || code == 438) && attempt < 2 {
+                        let Some(r) = resp.realm else {
+                            bail!("TURN Allocate {code} missing REALM");
+                        };
+                        let Some(n) = resp.nonce else {
+                            bail!("TURN Allocate {code} missing NONCE");
+                        };
+                        realm = r;
+                        nonce = n;
+                        continue;
+                    }
+                    bail!(
+                        "TURN Allocate rejected with error {code}: {}",
+                        resp.error_reason.as_deref().unwrap_or("unknown")
+                    );
+                }
+                other => bail!("unexpected STUN response 0x{other:04x} during Allocate"),
+            }
+        }
+
+        let relayed_addr = relayed_addr.unwrap_or_else(|| SocketAddr::new(server_ip, 0));
+
+        // Step 3: CreatePermission + ChannelBind (0x4000) with 438 stale-nonce retries.
+        for attempt in 0..3u8 {
+            let tx_id = random_tx_id();
+            let (perm_req, key) = if !cfg.username.is_empty() {
+                let auth = TurnAuth {
+                    username: &cfg.username,
+                    realm: &realm,
+                    nonce: &nonce,
+                    password: &cfg.password,
+                };
+                let k = compute_long_term_key(auth.username, auth.realm, auth.password)?;
+                (
+                    build_stun_request(
+                        STUN_CREATE_PERM_REQ,
+                        tx_id,
+                        &[(ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer_addr, tx_id))],
+                        Some(&auth),
+                    )?,
+                    Some(k),
+                )
+            } else {
+                (
+                    build_stun_request(
+                        STUN_CREATE_PERM_REQ,
+                        tx_id,
+                        &[(ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer_addr, tx_id))],
+                        None,
+                    )?,
+                    None,
+                )
+            };
+            let perm_resp = perform_stun_transaction(
+                &mut transport,
+                &perm_req,
+                STUN_CREATE_PERM_REQ,
+                tx_id,
+                key.as_deref(),
+                is_stream,
+                TURN_HANDSHAKE_TIMEOUT,
+            )
+            .await
+            .context("TURN CreatePermission failed")?;
+            match perm_resp.msg_type {
+                STUN_CREATE_PERM_RESP => break,
+                STUN_CREATE_PERM_ERR => {
+                    let code = perm_resp.error_code.unwrap_or(0);
+                    if code == 438 && attempt < 2 {
+                        if let Some(r) = perm_resp.realm {
+                            realm = r;
+                        }
+                        if let Some(n) = perm_resp.nonce {
+                            nonce = n;
+                        }
+                        continue;
+                    }
+                    bail!(
+                        "TURN CreatePermission for {peer_addr} failed (error {code}: {})",
+                        perm_resp.error_reason.as_deref().unwrap_or("forbidden")
+                    );
+                }
+                other => bail!("unexpected STUN response 0x{other:04x} to CreatePermission"),
+            }
+        }
+
+        for attempt in 0..3u8 {
+            let tx_id = random_tx_id();
+            let mut ch_attr = Vec::with_capacity(4);
+            ch_attr.extend_from_slice(&TURN_CHANNEL_WG.to_be_bytes());
+            ch_attr.extend_from_slice(&[0, 0]);
+            let (bind_req, key) = if !cfg.username.is_empty() {
+                let auth = TurnAuth {
+                    username: &cfg.username,
+                    realm: &realm,
+                    nonce: &nonce,
+                    password: &cfg.password,
+                };
+                let k = compute_long_term_key(auth.username, auth.realm, auth.password)?;
+                (
+                    build_stun_request(
+                        STUN_CHANNEL_BIND_REQ,
+                        tx_id,
+                        &[
+                            (ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer_addr, tx_id)),
+                            (ATTR_CHANNEL_NUMBER, ch_attr),
+                        ],
+                        Some(&auth),
+                    )?,
+                    Some(k),
+                )
+            } else {
+                (
+                    build_stun_request(
+                        STUN_CHANNEL_BIND_REQ,
+                        tx_id,
+                        &[
+                            (ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer_addr, tx_id)),
+                            (ATTR_CHANNEL_NUMBER, ch_attr),
+                        ],
+                        None,
+                    )?,
+                    None,
+                )
+            };
+            let bind_resp = perform_stun_transaction(
+                &mut transport,
+                &bind_req,
+                STUN_CHANNEL_BIND_REQ,
+                tx_id,
+                key.as_deref(),
+                is_stream,
+                TURN_HANDSHAKE_TIMEOUT,
+            )
+            .await
+            .context("TURN ChannelBind failed")?;
+            match bind_resp.msg_type {
+                STUN_CHANNEL_BIND_RESP => break,
+                STUN_CHANNEL_BIND_ERR => {
+                    let code = bind_resp.error_code.unwrap_or(0);
+                    if code == 438 && attempt < 2 {
+                        if let Some(r) = bind_resp.realm {
+                            realm = r;
+                        }
+                        if let Some(n) = bind_resp.nonce {
+                            nonce = n;
+                        }
+                        continue;
+                    }
+                    bail!(
+                        "TURN ChannelBind for {peer_addr} failed (error {code}: {})",
+                        bind_resp.error_reason.as_deref().unwrap_or("failed")
+                    );
+                }
+                other => bail!("unexpected STUN response 0x{other:04x} to ChannelBind"),
+            }
+        }
+
+        Ok(PreparedTurn {
+            server_addr,
+            transport,
+            relayed_addr,
+            realm,
+            nonce,
+            lifetime,
+        })
+    }
+
     pub async fn recv(&self, buf: &mut [u8]) -> Result<usize> {
         let mut rx = self.rx_from_turn.lock().await;
         let pkt = rx
@@ -545,7 +731,7 @@ impl TurnTransport {
     async fn connect(server_addr: SocketAddr, host: &str, cfg: &TurnConfig) -> Result<Self> {
         if !cfg.proto.is_stream() {
             let udp = crate::build_connected_udp_socket(server_addr, 2 * 1024 * 1024).await?;
-            return Ok(Self::Udp(udp, vec![0u8; 4096]));
+            return Ok(Self::Udp(udp, vec![0u8; 65535]));
         }
 
         let tcp = TcpStream::connect(server_addr)
@@ -559,6 +745,7 @@ impl TurnTransport {
 
         let sni = resolve_turn_sni(cfg.sni.as_deref(), host);
         let mut builder = SslConnector::builder(SslMethod::tls())?;
+        builder.set_min_proto_version(Some(boring::ssl::SslVersion::TLS1_2))?;
         #[cfg(windows)]
         crate::register::load_windows_root_certs(&mut builder);
         builder.set_alpn_protos(b"\x09stun.turn")?;
@@ -668,15 +855,20 @@ impl TurnWriter {
 async fn perform_stun_transaction(
     transport: &mut TurnTransport,
     req: &[u8],
+    req_type: u16,
     tx_id: [u8; 12],
+    integrity_key: Option<&[u8]>,
     is_stream: bool,
     total_timeout: Duration,
 ) -> Result<StunMessage> {
     transport.send_frame(req).await?;
     if is_stream {
-        return tokio::time::timeout(total_timeout, recv_stun_for_tx(transport, tx_id))
-            .await
-            .map_err(|_| anyhow!("STUN transaction timed out"))?;
+        return tokio::time::timeout(
+            total_timeout,
+            recv_stun_for_tx(transport, req_type, tx_id, integrity_key),
+        )
+        .await
+        .map_err(|_| anyhow!("STUN transaction timed out"))?;
     }
 
     let deadline = tokio::time::Instant::now() + total_timeout;
@@ -688,7 +880,12 @@ async fn perform_stun_transaction(
             bail!("STUN UDP transaction timed out");
         }
         let wait = rto.min(deadline - now);
-        match tokio::time::timeout(wait, recv_stun_for_tx(transport, tx_id)).await {
+        match tokio::time::timeout(
+            wait,
+            recv_stun_for_tx(transport, req_type, tx_id, integrity_key),
+        )
+        .await
+        {
             Ok(res) => return res,
             Err(_) => {
                 if tokio::time::Instant::now() >= deadline {
@@ -703,14 +900,14 @@ async fn perform_stun_transaction(
 
 async fn send_refresh_and_bind(
     writer: &mut TurnWriter,
-    auth_state: &Mutex<(String, String)>,
+    auth_state: &Mutex<(String, String, u32)>,
     username: &str,
     password: &str,
     peer_addr: SocketAddr,
 ) {
-    let (cur_realm, cur_nonce) = {
+    let (cur_realm, cur_nonce, cur_lifetime) = {
         let guard = auth_state.lock().await;
-        (guard.0.clone(), guard.1.clone())
+        (guard.0.clone(), guard.1.clone(), guard.2)
     };
     let auth_ref = if !username.is_empty() {
         Some(TurnAuth {
@@ -726,7 +923,16 @@ async fn send_refresh_and_bind(
     if let Ok(req) = build_stun_request(
         STUN_REFRESH_REQ,
         r_tx,
-        &[(ATTR_LIFETIME, TURN_DEFAULT_LIFETIME_SECS.to_be_bytes().to_vec())],
+        &[(ATTR_LIFETIME, cur_lifetime.to_be_bytes().to_vec())],
+        auth_ref.as_ref(),
+    ) {
+        let _ = writer.send_frame(&req).await;
+    }
+    let p_tx = random_tx_id();
+    if let Ok(req) = build_stun_request(
+        STUN_CREATE_PERM_REQ,
+        p_tx,
+        &[(ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer_addr, p_tx))],
         auth_ref.as_ref(),
     ) {
         let _ = writer.send_frame(&req).await;
@@ -739,8 +945,8 @@ async fn send_refresh_and_bind(
         STUN_CHANNEL_BIND_REQ,
         b_tx,
         &[
-            (ATTR_CHANNEL_NUMBER, ch_attr),
             (ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer_addr, b_tx)),
+            (ATTR_CHANNEL_NUMBER, ch_attr),
         ],
         auth_ref.as_ref(),
     ) {
@@ -783,14 +989,29 @@ async fn read_stream_turn_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> Resu
 
 async fn recv_stun_for_tx(
     transport: &mut TurnTransport,
+    req_type: u16,
     expected_tx: [u8; 12],
+    integrity_key: Option<&[u8]>,
 ) -> Result<StunMessage> {
+    let expected_method = req_type & 0x3EEF;
     loop {
         let frame = transport.recv_frame().await?;
-        if let Ok(msg) = parse_stun_message(&frame) {
-            if msg.tx_id == expected_tx {
-                return Ok(msg);
+        if let Ok(msg) = parse_stun_message_with_key(&frame, integrity_key) {
+            if msg.tx_id != expected_tx {
+                continue;
             }
+            if msg.has_fingerprint && !msg.fingerprint_ok {
+                continue;
+            }
+            let resp_method = msg.msg_type & 0x3EEF;
+            let resp_class = msg.msg_type & 0x0110;
+            if resp_method != expected_method || (resp_class != 0x0100 && resp_class != 0x0110) {
+                continue;
+            }
+            if resp_class == 0x0100 && integrity_key.is_some() && msg.has_integrity && !msg.integrity_ok {
+                bail!("STUN response failed MESSAGE-INTEGRITY verification");
+            }
+            return Ok(msg);
         }
     }
 }
@@ -842,7 +1063,26 @@ fn split_host_port(raw: &str, default_port: u16) -> Result<(String, u16)> {
     Ok((trimmed.to_string(), default_port))
 }
 
-async fn resolve_turn_server(host: &str, port: u16, proto: TurnProto) -> Result<SocketAddr> {
+const CF_TURN_V4_IPS: &[&str] = &["141.101.90.1", "162.159.207.1"];
+const CF_TURN_V6_IPS: &[&str] = &["2a06:98c1:3200::1", "2606:4700:48::1"];
+
+fn shuffle_addrs(addrs: &mut [SocketAddr]) {
+    if addrs.len() <= 1 {
+        return;
+    }
+    for i in (1..addrs.len()).rev() {
+        let mut r = [0u8; 1];
+        let _ = rand_bytes(&mut r);
+        let j = usize::from(r[0]) % (i + 1);
+        addrs.swap(i, j);
+    }
+}
+
+async fn resolve_turn_candidates(
+    host: &str,
+    port: u16,
+    proto: TurnProto,
+) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>)> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         if proto.force_v4() && !ip.is_ipv4() {
             bail!("TurnProto '{}' requires an IPv4 TurnServer (got {ip})", proto.label());
@@ -850,18 +1090,47 @@ async fn resolve_turn_server(host: &str, port: u16, proto: TurnProto) -> Result<
         if proto.force_v6() && !ip.is_ipv6() {
             bail!("TurnProto '{}' requires an IPv6 TurnServer (got {ip})", proto.label());
         }
-        return Ok(SocketAddr::new(ip, port));
+        return Ok((vec![SocketAddr::new(ip, port)], Vec::new()));
     }
-    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .with_context(|| format!("failed to resolve TurnServer '{host}:{port}'"))?
-        .collect();
-    resolved
+
+    let mut candidates: Vec<SocketAddr> = Vec::new();
+    if let Ok(iter) = tokio::net::lookup_host((host, port)).await {
+        for addr in iter {
+            if !candidates.contains(&addr) {
+                candidates.push(addr);
+            }
+        }
+    }
+    if host.eq_ignore_ascii_case("turn.cloudflare.com") {
+        for ip_str in CF_TURN_V4_IPS.iter().chain(CF_TURN_V6_IPS.iter()) {
+            if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                let addr = SocketAddr::new(ip, port);
+                if !candidates.contains(&addr) {
+                    candidates.push(addr);
+                }
+            }
+        }
+    }
+
+    let filtered: Vec<SocketAddr> = candidates
         .into_iter()
-        .find(|addr| {
+        .filter(|addr| {
             (!proto.force_v4() || addr.is_ipv4()) && (!proto.force_v6() || addr.is_ipv6())
         })
-        .ok_or_else(|| anyhow!("no matching address found for TurnServer '{host}:{port}'"))
+        .collect();
+    if filtered.is_empty() {
+        bail!("no matching address found for TurnServer '{host}:{port}'");
+    }
+
+    // Prefer IPv6 for stream protocols (TCP/TLS, avoids ISP IPv4 RSTs) and IPv4 for UDP
+    // (avoids ISP IPv6 UDP drops), racing each pool in parallel with fallback to the other.
+    let prefer_v6 = proto.is_stream() && !proto.force_v4();
+    let (mut preferred, mut fallback): (Vec<SocketAddr>, Vec<SocketAddr>) = filtered
+        .into_iter()
+        .partition(|a| if prefer_v6 { a.is_ipv6() } else { a.is_ipv4() });
+    shuffle_addrs(&mut preferred);
+    shuffle_addrs(&mut fallback);
+    Ok((preferred, fallback))
 }
 
 struct TurnAuth<'a> {
@@ -880,8 +1149,13 @@ struct StunMessage {
     lifetime: Option<u32>,
     error_code: Option<u16>,
     error_reason: Option<String>,
+    peer_addr: Option<SocketAddr>,
     relayed_addr: Option<SocketAddr>,
     data: Option<Vec<u8>>,
+    has_integrity: bool,
+    integrity_ok: bool,
+    has_fingerprint: bool,
+    fingerprint_ok: bool,
 }
 
 fn random_tx_id() -> [u8; 12] {
@@ -900,7 +1174,21 @@ fn encode_channel_data(channel: u16, payload: &[u8], pad_to_4: bool) -> Vec<u8> 
     out
 }
 
-fn unwrap_turn_rx_frame(frame: &[u8]) -> Option<Vec<u8>> {
+fn build_send_indication(peer_addr: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let tx_id = random_tx_id();
+    build_stun_request(
+        STUN_SEND_INDICATION,
+        tx_id,
+        &[
+            (ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer_addr, tx_id)),
+            (ATTR_DATA, payload.to_vec()),
+        ],
+        None,
+    )
+    .unwrap_or_default()
+}
+
+fn unwrap_turn_rx_frame(frame: &[u8], expected_peer: Option<SocketAddr>) -> Option<Vec<u8>> {
     if frame.len() >= 4 && (frame[0] & 0xC0) == 0x40 {
         let ch = u16::from_be_bytes([frame[0], frame[1]]);
         let len = u16::from_be_bytes([frame[2], frame[3]]) as usize;
@@ -911,6 +1199,11 @@ fn unwrap_turn_rx_frame(frame: &[u8]) -> Option<Vec<u8>> {
     }
     if let Ok(msg) = parse_stun_message(frame) {
         if msg.msg_type == STUN_DATA_INDICATION {
+            if let (Some(exp), Some(got)) = (expected_peer, msg.peer_addr) {
+                if exp != got {
+                    return None;
+                }
+            }
             return msg.data;
         }
     }
@@ -949,11 +1242,11 @@ fn decode_xor_addr(val: &[u8], tx_id: [u8; 12]) -> Option<SocketAddr> {
     }
     let port = u16::from_be_bytes([val[2], val[3]]) ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
     match val[1] {
-        0x01 if val.len() >= 8 => {
+        0x01 if val.len() == 8 => {
             let xip = u32::from_be_bytes([val[4], val[5], val[6], val[7]]) ^ STUN_MAGIC_COOKIE;
             Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(xip)), port))
         }
-        0x02 if val.len() >= 20 => {
+        0x02 if val.len() == 20 => {
             let mut mask = [0u8; 16];
             mask[..4].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
             mask[4..16].copy_from_slice(&tx_id);
@@ -975,6 +1268,13 @@ fn append_stun_attr(buf: &mut Vec<u8>, attr_type: u16, val: &[u8]) {
     for _ in 0..pad {
         buf.push(0);
     }
+}
+
+fn compute_long_term_key(username: &str, realm: &str, password: &str) -> Result<Vec<u8>> {
+    let cred_str = format!("{username}:{realm}:{password}");
+    let key = hash(MessageDigest::md5(), cred_str.as_bytes())
+        .map_err(|e| anyhow!("MD5 failed: {e}"))?;
+    Ok(key.to_vec())
 }
 
 fn build_stun_request(
@@ -1002,17 +1302,31 @@ fn build_stun_request(
         let len_with_integrity = (buf.len() - STUN_HEADER_LEN + 24) as u16;
         buf[2..4].copy_from_slice(&len_with_integrity.to_be_bytes());
 
-        let cred_str = format!("{}:{}:{}", a.username, a.realm, a.password);
-        let key = hash(MessageDigest::md5(), cred_str.as_bytes())
-            .map_err(|e| anyhow!("MD5 failed: {e}"))?;
+        let key = compute_long_term_key(a.username, a.realm, a.password)?;
         let hmac_bytes = hmac_sha1(&key, &buf)?;
         append_stun_attr(&mut buf, ATTR_MESSAGE_INTEGRITY, &hmac_bytes);
-    } else {
-        let len = (buf.len() - STUN_HEADER_LEN) as u16;
-        buf[2..4].copy_from_slice(&len.to_be_bytes());
     }
 
+    // RFC 5389 §15.5: FINGERPRINT covers header (with length including FINGERPRINT = 8 bytes)
+    // and all attributes up to (excluding) FINGERPRINT, XORed with 0x5354554e ("STUN").
+    let len_with_fp = (buf.len() - STUN_HEADER_LEN + 8) as u16;
+    buf[2..4].copy_from_slice(&len_with_fp.to_be_bytes());
+    let fp = crc32_ieee(&buf) ^ FINGERPRINT_XOR_VALUE;
+    append_stun_attr(&mut buf, ATTR_FINGERPRINT, &fp.to_be_bytes());
+
     Ok(buf)
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
 }
 
 /// Computes RFC 2104 HMAC-SHA1 using BoringSSL's SHA-1 digest.
@@ -1046,6 +1360,10 @@ fn hmac_sha1(key: &[u8], data: &[u8]) -> Result<[u8; 20]> {
 }
 
 fn parse_stun_message(raw: &[u8]) -> Result<StunMessage> {
+    parse_stun_message_with_key(raw, None)
+}
+
+fn parse_stun_message_with_key(raw: &[u8], integrity_key: Option<&[u8]>) -> Result<StunMessage> {
     if raw.len() < STUN_HEADER_LEN {
         bail!("STUN message too short");
     }
@@ -1058,6 +1376,9 @@ fn parse_stun_message(raw: &[u8]) -> Result<StunMessage> {
     }
     let msg_type = u16::from_be_bytes([raw[0], raw[1]]);
     let msg_len = u16::from_be_bytes([raw[2], raw[3]]) as usize;
+    if msg_len % 4 != 0 {
+        bail!("STUN message length {msg_len} is not a multiple of 4");
+    }
     if raw.len() < STUN_HEADER_LEN + msg_len {
         bail!("truncated STUN message");
     }
@@ -1073,30 +1394,51 @@ fn parse_stun_message(raw: &[u8]) -> Result<StunMessage> {
     let mut pos = STUN_HEADER_LEN;
     let end = STUN_HEADER_LEN + msg_len;
     while pos + 4 <= end {
+        let attr_start = pos;
         let attr_type = u16::from_be_bytes([raw[pos], raw[pos + 1]]);
         let attr_len = u16::from_be_bytes([raw[pos + 2], raw[pos + 3]]) as usize;
         pos += 4;
-        if pos + attr_len > end {
-            break;
+        let padded = (attr_len + 3) & !3;
+        if pos + attr_len > end || pos + padded > end {
+            bail!("truncated STUN attribute");
         }
         let val = &raw[pos..pos + attr_len];
         match attr_type {
             ATTR_REALM => out.realm = Some(String::from_utf8_lossy(val).to_string()),
             ATTR_NONCE => out.nonce = Some(String::from_utf8_lossy(val).to_string()),
-            ATTR_LIFETIME if val.len() >= 4 => {
+            ATTR_LIFETIME if val.len() == 4 => {
                 out.lifetime = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
             }
             ATTR_ERROR_CODE if val.len() >= 4 => {
                 let class = u16::from(val[2] & 0x07);
                 let number = u16::from(val[3]);
-                out.error_code = Some(class * 100 + number);
-                out.error_reason = Some(String::from_utf8_lossy(&val[4..]).to_string());
+                if (3..=6).contains(&class) && number < 100 {
+                    out.error_code = Some(class * 100 + number);
+                    out.error_reason = Some(String::from_utf8_lossy(&val[4..]).to_string());
+                }
             }
+            ATTR_XOR_PEER_ADDRESS => out.peer_addr = decode_xor_addr(val, tx_id),
             ATTR_XOR_RELAYED_ADDRESS => out.relayed_addr = decode_xor_addr(val, tx_id),
             ATTR_DATA => out.data = Some(val.to_vec()),
+            ATTR_MESSAGE_INTEGRITY if val.len() == 20 => {
+                out.has_integrity = true;
+                if let Some(key) = integrity_key {
+                    let mut check_buf = raw[..attr_start].to_vec();
+                    let len_to_mi = (attr_start - STUN_HEADER_LEN + 24) as u16;
+                    check_buf[2..4].copy_from_slice(&len_to_mi.to_be_bytes());
+                    if let Ok(expected_hmac) = hmac_sha1(key, &check_buf) {
+                        out.integrity_ok = expected_hmac == val;
+                    }
+                }
+            }
+            ATTR_FINGERPRINT if val.len() == 4 => {
+                out.has_fingerprint = true;
+                let got = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+                let expected = crc32_ieee(&raw[..attr_start]) ^ FINGERPRINT_XOR_VALUE;
+                out.fingerprint_ok = got == expected;
+            }
             _ => {}
         }
-        let padded = (attr_len + 3) & !3;
         pos += padded;
     }
 
@@ -1127,11 +1469,29 @@ mod tests {
             Some(&auth),
         )
         .unwrap();
-        let parsed = parse_stun_message(&req).unwrap();
+        let key = compute_long_term_key("u1", "cloudflare.com", "p1").unwrap();
+        let parsed = parse_stun_message_with_key(&req, Some(&key)).unwrap();
         assert_eq!(parsed.msg_type, STUN_CREATE_PERM_REQ);
         assert_eq!(parsed.tx_id, tx_id);
         assert_eq!(parsed.realm.as_deref(), Some("cloudflare.com"));
         assert_eq!(parsed.nonce.as_deref(), Some("n1"));
+        assert!(parsed.has_integrity && parsed.integrity_ok);
+        assert!(parsed.has_fingerprint && parsed.fingerprint_ok);
+
+        let ind = build_send_indication(peer, b"WG-PAYLOAD");
+        let parsed_ind = parse_stun_message(&ind).unwrap();
+        assert_eq!(parsed_ind.msg_type, STUN_SEND_INDICATION);
+        assert_eq!(parsed_ind.peer_addr, Some(peer));
+        assert_eq!(parsed_ind.data.as_deref(), Some(&b"WG-PAYLOAD"[..]));
+        assert!(parsed_ind.has_fingerprint && parsed_ind.fingerprint_ok);
+
+        // Verify trailing RFC 5389 FINGERPRINT attribute (8 bytes: type=0x8028, len=4, crc32^0x5354554e)
+        let fp_off = req.len() - 8;
+        assert_eq!(u16::from_be_bytes([req[fp_off], req[fp_off + 1]]), ATTR_FINGERPRINT);
+        assert_eq!(u16::from_be_bytes([req[fp_off + 2], req[fp_off + 3]]), 4);
+        let got_fp = u32::from_be_bytes([req[fp_off + 4], req[fp_off + 5], req[fp_off + 6], req[fp_off + 7]]);
+        let expected_fp = crc32_ieee(&req[..fp_off]) ^ FINGERPRINT_XOR_VALUE;
+        assert_eq!(got_fp, expected_fp);
     }
 
     #[tokio::test]
@@ -1149,7 +1509,7 @@ mod tests {
         });
 
         let got = read_stream_turn_frame(&mut rx).await.unwrap();
-        assert_eq!(unwrap_turn_rx_frame(&got).as_deref(), Some(payload.as_slice()));
+        assert_eq!(unwrap_turn_rx_frame(&got, None).as_deref(), Some(payload.as_slice()));
     }
 
     #[tokio::test]
@@ -1289,7 +1649,7 @@ mod tests {
                 tokio::select! {
                     res = read_stream_turn_frame(&mut tcp) => {
                         let Ok(frame) = res else { break; };
-                        if let Some(payload) = unwrap_turn_rx_frame(&frame) {
+                        if let Some(payload) = unwrap_turn_rx_frame(&frame, None) {
                             let _ = relay_udp.send(&payload).await;
                         }
                     }

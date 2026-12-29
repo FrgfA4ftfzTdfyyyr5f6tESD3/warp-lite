@@ -10,7 +10,8 @@ Lightweight Cloudflare WARP client (MASQUE H3/H2 & WireGuard)
 Usage: warp-lite [COMMAND] [OPTIONS]
 
 Commands:
-  connect      Connect to the Cloudflare WARP tunnel (default)
+  menu         Launch interactive terminal menu (default when no args are given)
+  connect      Connect to the Cloudflare WARP tunnel
   register     Register new MASQUE and WireGuard device profiles in config.json
   refresh      Fetch latest endpoints, peer keys, and policy via GET /v0/reg/{id}
   rotate-keys  Rotate P-256 and X25519 keys in-place via PATCH /v0/reg/{id}
@@ -155,6 +156,7 @@ impl Default for ConnectArgs {
 }
 
 enum ParsedCommand {
+    Menu,
     Help,
     Version,
     Reset,
@@ -194,12 +196,13 @@ fn parse_cli_args() -> Result<ParsedCommand> {
 
 fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
     if raw.is_empty() {
-        return Ok(ParsedCommand::Help);
+        return Ok(ParsedCommand::Menu);
     }
 
     let mut idx = 0usize;
     let first = raw[0].as_str();
     match first {
+        "menu" => return Ok(ParsedCommand::Menu),
         "-h" | "--help" => return Ok(ParsedCommand::Help),
         "-V" | "--version" => return Ok(ParsedCommand::Version),
         "reset" => {
@@ -468,6 +471,10 @@ fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
 /// Parses CLI arguments, executes `reset` or `register` if requested, and returns `ConnectArgs` for `connect`.
 pub async fn handle_cli(config_path: &str) -> Result<Option<ConnectArgs>> {
     match parse_cli_args()? {
+        ParsedCommand::Menu => {
+            crate::ui::run_interactive_menu(config_path).await?;
+            Ok(None)
+        }
         ParsedCommand::Help => {
             println!("{HELP_TEXT}");
             Ok(None)
@@ -527,7 +534,7 @@ pub async fn handle_cli(config_path: &str) -> Result<Option<ConnectArgs>> {
 }
 
 /// Removes an existing configuration file and deregisters its devices on Cloudflare.
-async fn reset_config(config_path: &str) -> Result<()> {
+pub async fn reset_config(config_path: &str) -> Result<()> {
     if !Path::new(config_path).exists() {
         println!("[CLI] No existing {config_path} found.");
         return Ok(());
@@ -562,7 +569,7 @@ async fn reset_config(config_path: &str) -> Result<()> {
 }
 
 /// Registers new MASQUE and WireGuard WARP profiles via `/v0/reg` and saves them into `config_path`.
-async fn register_device(config_path: &str, force: bool) -> Result<()> {
+pub async fn register_device(config_path: &str, force: bool) -> Result<()> {
     if Path::new(config_path).exists() && !force {
         bail!("{config_path} already exists. Use `register --force` to overwrite it.");
     }
@@ -613,7 +620,7 @@ async fn register_masque_profile() -> Result<config::Config> {
 }
 
 /// Refreshes endpoints, peer keys, and tunnel IPs from `GET /v0/reg/{id}`.
-async fn refresh_config(config_path: &str) -> Result<()> {
+pub async fn refresh_config(config_path: &str) -> Result<()> {
     let mut cfg = config::Config::load_from_file(config_path)?;
 
     println!("[REFRESH] Fetching MASQUE config via GET /v0/reg/{}...", cfg.id);
@@ -653,7 +660,7 @@ async fn refresh_config(config_path: &str) -> Result<()> {
 }
 
 /// Rotates P-256 and X25519 keys in-place via `PATCH /v0/reg/{id}` while keeping the same account.
-async fn rotate_keys(config_path: &str) -> Result<()> {
+pub async fn rotate_keys(config_path: &str) -> Result<()> {
     let mut cfg = config::Config::load_from_file(config_path)?;
 
     println!("[ROTATE] Rotating MASQUE P-256 key via PATCH /v0/reg/{}...", cfg.id);
@@ -859,6 +866,8 @@ mod tests {
                 ..
             }) if cc == "list"
         ));
+        assert!(matches!(parse_cli_args_from(&s(&[])).unwrap(), ParsedCommand::Menu));
+        assert!(matches!(parse_cli_args_from(&s(&["menu"])).unwrap(), ParsedCommand::Menu));
         assert!(parse_cli_args_from(&s(&["connect", "--h2", "--ws-country", "fl"])).is_err());
         assert!(matches!(
             parse_cli_args_from(&s(&[

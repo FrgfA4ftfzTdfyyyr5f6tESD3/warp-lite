@@ -26,6 +26,7 @@ mod scan;
 mod tls;
 mod turn;
 mod tun_dev;
+mod ui;
 mod util;
 mod wireguard;
 mod ws_worker;
@@ -42,6 +43,10 @@ async fn main() -> Result<()> {
     let Some(args) = cli::handle_cli(CONFIG_PATH).await? else {
         return Ok(());
     };
+    run_connect(args).await
+}
+
+pub(crate) async fn run_connect(args: cli::ConnectArgs) -> Result<()> {
     if args
         .ws_country
         .as_deref()
@@ -474,7 +479,9 @@ async fn run_h2_mode(
             join_set.spawn(async move {
                 if idx > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis((idx as u64) * 150)).await;
-                    eprintln!("[H2][EYEBALLS] Racing {cand} (pq={try_pq}) ...");
+                    if !ui::is_clean_mode() {
+                        eprintln!("[H2][EYEBALLS] Racing {cand} (pq={try_pq}) ...");
+                    }
                 }
                 let res = masque_h2::connect_h2(cand, &sni, &uri, &cert, &key, try_pq).await;
                 (cand, res)
