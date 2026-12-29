@@ -66,30 +66,6 @@ class MainActivity : AppCompatActivity() {
     private var connectedSinceMs = 0L
     private var pulseAnim: ObjectAnimator? = null
     private var traceFetched = false
-    private var activeCoverEt: EditText? = null
-    private var activeWgConfEt: EditText? = null
-
-    private val pickCoverLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            uri?.let {
-                copyUriToFilesDir(it, "cover_selected.hex")?.let { name ->
-                    prefs.coverFile = name
-                    activeCoverEt?.setText(name)
-                    refreshModeCard()
-                }
-            }
-        }
-
-    private val pickWgConfLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            uri?.let {
-                copyUriToFilesDir(it, "custom_wg.conf")?.let { name ->
-                    prefs.wgConf = name
-                    activeWgConfEt?.setText(name)
-                    refreshModeCard()
-                }
-            }
-        }
 
     private val vpnPermLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
@@ -229,10 +205,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<ImageButton>(R.id.btnSettings).setOnClickListener {
-            showSettingsSheet()
+            startActivity(Intent(this, SettingsActivity::class.java))
         }
 
         uiHandler.post(poller)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshModeCard()
+        refreshPreConnectLocation()
     }
 
     override fun onDestroy() {
@@ -501,27 +483,6 @@ class MainActivity : AppCompatActivity() {
         sheet.show()
     }
 
-    private fun copyUriToFilesDir(uri: Uri, fallbackName: String): String? {
-        return try {
-            var name = fallbackName
-            contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0 && cursor.moveToFirst()) {
-                    cursor.getString(idx)?.takeIf { it.isNotBlank() }?.let { name = it }
-                }
-            }
-            val outFile = File(filesDir, name)
-            contentResolver.openInputStream(uri)?.use { input ->
-                outFile.outputStream().use { output -> input.copyTo(output) }
-            }
-            Snackbar.make(btnConnectRing, "Imported ${outFile.name}", Snackbar.LENGTH_SHORT).show()
-            outFile.name
-        } catch (_: Throwable) {
-            Snackbar.make(btnConnectRing, "Failed to import file.", Snackbar.LENGTH_SHORT).show()
-            null
-        }
-    }
-
     private fun runCleanTool(cmd: String, pendingMsg: String, okMsg: String) {
         Snackbar.make(btnConnectRing, pendingMsg, Snackbar.LENGTH_SHORT).show()
         executor.execute {
@@ -531,170 +492,5 @@ class MainActivity : AppCompatActivity() {
                 Snackbar.make(btnConnectRing, msg, Snackbar.LENGTH_LONG).show()
             }
         }
-    }
-
-    private fun bindAccordion(header: TextView, body: View, title: String) {
-        header.setOnClickListener {
-            val show = body.visibility != View.VISIBLE
-            body.visibility = if (show) View.VISIBLE else View.GONE
-            header.text = if (show) "$title  ▾" else "$title  ▸"
-        }
-    }
-
-    private fun showSettingsSheet() {
-        val sheet = BottomSheetDialog(this)
-        val v = LayoutInflater.from(this).inflate(R.layout.dialog_settings_sheet, null)
-
-        bindAccordion(v.findViewById(R.id.hdrNetwork), v.findViewById(R.id.secNetwork), "NETWORK & STEALTH")
-        bindAccordion(v.findViewById(R.id.hdrProfiles), v.findViewById(R.id.secProfiles), "PROFILES & COVER FILES")
-        bindAccordion(v.findViewById(R.id.hdrWs), v.findViewById(R.id.secWs), "SMART WEBSOCKET (--ws)")
-        bindAccordion(v.findViewById(R.id.hdrTurn), v.findViewById(R.id.secTurn), "TURN RELAY (--turn)")
-        bindAccordion(v.findViewById(R.id.hdrAccount), v.findViewById(R.id.secAccount), "OPTIMIZATION & ACCOUNT")
-
-        val etProtonCc = v.findViewById<EditText>(R.id.etSetProtonCc)
-        val etMtu = v.findViewById<EditText>(R.id.etSetMtu)
-        val etSni = v.findViewById<EditText>(R.id.etSetSni)
-        val swPq = v.findViewById<MaterialSwitch>(R.id.swSetPq)
-        val swH2Verify = v.findViewById<MaterialSwitch>(R.id.swSetH2Verify)
-        val etCover = v.findViewById<EditText>(R.id.etSetCover)
-        val etWgConf = v.findViewById<EditText>(R.id.etSetWgConf)
-        val etWsUri = v.findViewById<EditText>(R.id.etSetWsUri)
-        val etWsCountry = v.findViewById<EditText>(R.id.etSetWsCountry)
-        val etWsDomains = v.findViewById<EditText>(R.id.etSetWsDomains)
-        val swWsSync = v.findViewById<MaterialSwitch>(R.id.swSetWsSync)
-        val spTurnProto = v.findViewById<Spinner>(R.id.spinnerSetTurnProto)
-        val etTurnPort = v.findViewById<EditText>(R.id.etSetTurnPort)
-        val etTurnServer = v.findViewById<EditText>(R.id.etSetTurnServer)
-        val etTurnUser = v.findViewById<EditText>(R.id.etSetTurnUser)
-        val etTurnPass = v.findViewById<EditText>(R.id.etSetTurnPass)
-        val etTurnRealm = v.findViewById<EditText>(R.id.etSetTurnRealm)
-        val etTurnSni = v.findViewById<EditText>(R.id.etSetTurnSni)
-        val swTurnSave = v.findViewById<MaterialSwitch>(R.id.swSetTurnSave)
-        val spScanProto = v.findViewById<Spinner>(R.id.spinnerSetScanProto)
-        val etScanLimit = v.findViewById<EditText>(R.id.etSetScanLimit)
-
-        val turnProtos = listOf("default", "udp", "udp4", "udp6", "tcp", "tcp4", "tcp6", "tls", "tls4", "tls6")
-        val scanProtos = listOf("--all", "--h2", "--h3", "--wg")
-        spTurnProto.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, turnProtos)
-        spScanProto.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, scanProtos)
-
-        etProtonCc.setText(prefs.protonCc)
-        etMtu.setText(prefs.mtu)
-        etSni.setText(prefs.sni)
-        swPq.isChecked = !prefs.noPq
-        swH2Verify.isChecked = prefs.h2Verify
-        etCover.setText(prefs.coverFile)
-        etWgConf.setText(prefs.wgConf)
-        etWsUri.setText(prefs.wsUri)
-        etWsCountry.setText(prefs.wsCountry)
-        etWsDomains.setText(prefs.wsDomains)
-        swWsSync.isChecked = prefs.wsSync
-        spTurnProto.setSelection(turnProtos.indexOf(prefs.turnProto).coerceAtLeast(0))
-        etTurnPort.setText(prefs.turnPort)
-        etTurnServer.setText(prefs.turnServer)
-        etTurnUser.setText(prefs.turnUser)
-        etTurnPass.setText(prefs.turnPass)
-        etTurnRealm.setText(prefs.turnRealm)
-        etTurnSni.setText(prefs.turnSni)
-        swTurnSave.isChecked = prefs.turnSave
-        spScanProto.setSelection(scanProtos.indexOf(prefs.scanProto).coerceAtLeast(0))
-        etScanLimit.setText(prefs.scanLimit)
-
-        activeCoverEt = etCover
-        activeWgConfEt = etWgConf
-
-        v.findViewById<MaterialButton>(R.id.btnTurnPresetTls).setOnClickListener {
-            spTurnProto.setSelection(turnProtos.indexOf("tls"))
-            etTurnPort.setText("443")
-        }
-        v.findViewById<MaterialButton>(R.id.btnTurnPresetTcp).setOnClickListener {
-            spTurnProto.setSelection(turnProtos.indexOf("tcp"))
-            etTurnPort.setText("3478")
-        }
-        v.findViewById<MaterialButton>(R.id.btnTurnPresetUdp).setOnClickListener {
-            spTurnProto.setSelection(turnProtos.indexOf("udp"))
-            etTurnPort.setText("3478")
-        }
-
-        fun saveFields() {
-            prefs.protonCc = etProtonCc.text.toString().trim()
-            prefs.mtu = etMtu.text.toString().trim()
-            prefs.sni = etSni.text.toString().trim()
-            prefs.noPq = !swPq.isChecked
-            prefs.h2Verify = swH2Verify.isChecked
-            prefs.coverFile = etCover.text.toString().trim()
-            prefs.wgConf = etWgConf.text.toString().trim()
-            prefs.wsUri = etWsUri.text.toString().trim()
-            prefs.wsCountry = etWsCountry.text.toString().trim()
-            prefs.wsDomains = etWsDomains.text.toString().trim()
-            prefs.wsSync = swWsSync.isChecked
-            prefs.turnProto = turnProtos[spTurnProto.selectedItemPosition]
-            prefs.turnPort = etTurnPort.text.toString().trim()
-            prefs.turnServer = etTurnServer.text.toString().trim()
-            prefs.turnUser = etTurnUser.text.toString().trim()
-            prefs.turnPass = etTurnPass.text.toString().trim()
-            prefs.turnRealm = etTurnRealm.text.toString().trim()
-            prefs.turnSni = etTurnSni.text.toString().trim()
-            prefs.turnSave = swTurnSave.isChecked
-            prefs.scanProto = scanProtos[spScanProto.selectedItemPosition]
-            prefs.scanLimit = etScanLimit.text.toString().trim().ifEmpty { "40" }
-            refreshPreConnectLocation()
-            refreshModeCard()
-        }
-
-        v.findViewById<MaterialButton>(R.id.btnSetPickCover).setOnClickListener {
-            pickCoverLauncher.launch(arrayOf("*/*"))
-        }
-        v.findViewById<MaterialButton>(R.id.btnSetPickWgConf).setOnClickListener {
-            pickWgConfLauncher.launch(arrayOf("*/*"))
-        }
-        v.findViewById<MaterialButton>(R.id.btnSetScan).setOnClickListener {
-            saveFields()
-            runCleanTool("scan ${prefs.scanProto} --limit ${prefs.scanLimit}", "Scanning endpoints...", "Endpoint scan complete.")
-        }
-        v.findViewById<MaterialButton>(R.id.btnSetRegister).setOnClickListener {
-            runCleanTool("register --force", "Registering device...", "Device registered.")
-        }
-        v.findViewById<MaterialButton>(R.id.btnSetRefresh).setOnClickListener {
-            runCleanTool("refresh", "Refreshing profile...", "Profile refreshed.")
-        }
-        v.findViewById<MaterialButton>(R.id.btnSetRotate).setOnClickListener {
-            runCleanTool("rotate-keys", "Rotating keys...", "Keys rotated.")
-        }
-        v.findViewById<MaterialButton>(R.id.btnSetProtonSync).setOnClickListener {
-            runCleanTool("proton sync", "Syncing Proton servers...", "Proton servers synced.")
-        }
-        v.findViewById<MaterialButton>(R.id.btnSetProtonSelect).setOnClickListener {
-            saveFields()
-            val cc = prefs.protonCc
-            val stack = if (prefs.ipStack == "-6" || prefs.ipStack == "-4") " ${prefs.ipStack}" else ""
-            val cmd = if (cc.isNotEmpty()) "proton select $cc$stack" else "proton select$stack"
-            runCleanTool(cmd.trim(), "Selecting Proton server...", "Proton server updated.")
-        }
-        v.findViewById<MaterialButton>(R.id.btnSetProtonLogout).setOnClickListener {
-            runCleanTool("proton logout", "Logging out of Proton...", "Proton session cleared.")
-        }
-        v.findViewById<MaterialButton>(R.id.btnSetReset).setOnClickListener {
-            AlertDialog.Builder(this)
-                .setTitle("Reset Registration")
-                .setMessage("Delete saved WARP device keys and configuration?")
-                .setPositiveButton("Reset") { _, _ ->
-                    runCleanTool("reset", "Resetting config...", "Device registration reset.")
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
-        }
-        v.findViewById<MaterialButton>(R.id.btnCloseSettings).setOnClickListener {
-            saveFields()
-            sheet.dismiss()
-        }
-
-        sheet.setOnDismissListener {
-            saveFields()
-            activeCoverEt = null
-            activeWgConfEt = null
-        }
-        sheet.setContentView(v)
-        sheet.show()
     }
 }

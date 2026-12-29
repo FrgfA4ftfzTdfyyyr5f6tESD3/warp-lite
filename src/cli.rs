@@ -170,6 +170,9 @@ pub(crate) enum ParsedCommand {
         sub: String,
         country: Option<String>,
         prefer_ipv6_opt: Option<bool>,
+        user: Option<String>,
+        pass: Option<String>,
+        totp: Option<String>,
     },
     Connect(ConnectArgs),
 }
@@ -280,21 +283,43 @@ pub(crate) fn parse_cli_args_from(raw: &[String]) -> Result<ParsedCommand> {
             }
             let mut country = None;
             let mut prefer_ipv6_opt = None;
-            for token in raw.iter().skip(2).map(String::as_str) {
-                match token {
+            let mut user = None;
+            let mut pass = None;
+            let mut totp = None;
+            let mut i = 2usize;
+            while i < raw.len() {
+                let token = raw[i].as_str();
+                let (flag, inline_val) = match token.split_once('=') {
+                    Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+                    _ => (token, None),
+                };
+                match flag {
                     "-h" | "--help" => return Ok(ParsedCommand::Help),
                     "-4" | "--ipv4" if sub == "select" => prefer_ipv6_opt = Some(false),
                     "-6" | "--ipv6" if sub == "select" => prefer_ipv6_opt = Some(true),
+                    "--user" if sub == "login" => {
+                        user = Some(next_arg_value(&raw, &mut i, inline_val, flag)?);
+                    }
+                    "--pass" if sub == "login" => {
+                        pass = Some(next_arg_value(&raw, &mut i, inline_val, flag)?);
+                    }
+                    "--totp" if sub == "login" => {
+                        totp = Some(next_arg_value(&raw, &mut i, inline_val, flag)?);
+                    }
                     other if !other.starts_with('-') && sub == "select" && country.is_none() => {
                         country = Some(other.to_string());
                     }
                     other => bail!("unexpected argument '{other}' for `proton {sub}`"),
                 }
+                i += 1;
             }
             return Ok(ParsedCommand::Proton {
                 sub,
                 country,
                 prefer_ipv6_opt,
+                user,
+                pass,
+                totp,
             });
         }
         "connect" => idx = 1,
@@ -515,10 +540,22 @@ pub(crate) async fn execute_parsed_command(
             sub,
             country,
             prefer_ipv6_opt,
+            user,
+            pass,
+            totp,
         } => {
             match sub.as_str() {
                 "login" => {
-                    crate::providers::proton::run_proton_login().await?;
+                    if let (Some(u), Some(p)) = (user.as_deref(), pass.as_deref()) {
+                        crate::providers::proton::run_proton_login_with_credentials(
+                            u,
+                            p,
+                            totp.as_deref(),
+                        )
+                        .await?;
+                    } else {
+                        crate::providers::proton::run_proton_login().await?;
+                    }
                 }
                 "sync" => {
                     crate::providers::proton::run_proton_sync().await?;

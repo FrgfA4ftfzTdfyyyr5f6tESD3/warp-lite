@@ -69,8 +69,9 @@ jobs:
           ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
           gradle assembleUserRelease assembleDevDebug
-          cp app/build/outputs/apk/user/release/*.apk app/build/outputs/apk/warp-lite-android.apk
-          cp app/build/outputs/apk/dev/debug/*.apk app/build/outputs/apk/warp-lite-android-dev-debug.apk
+          cp app/build/outputs/apk/user/release/app-user-arm64-v8a-release.apk app/build/outputs/apk/warp-lite-android-arm64-v8a.apk
+          cp app/build/outputs/apk/user/release/app-user-armeabi-v7a-release.apk app/build/outputs/apk/warp-lite-android-armeabi-v7a.apk
+          cp app/build/outputs/apk/dev/debug/app-dev-arm64-v8a-debug.apk app/build/outputs/apk/warp-lite-android-dev-arm64-v8a-debug.apk
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4

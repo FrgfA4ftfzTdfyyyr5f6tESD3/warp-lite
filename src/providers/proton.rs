@@ -547,13 +547,34 @@ fn prompt_secret(label: &str) -> Result<String> {
 pub async fn run_proton_login() -> Result<()> {
     let username = prompt_line("[PROTON] Username / Email: ")?;
     let password = prompt_secret("[PROTON] Password: ")?;
+    login_with_credentials_inner(&username, &password, None, true).await
+}
+
+/// Non-interactive Proton VPN login (for mobile UI / CLI flags) with optional 2FA code.
+pub async fn run_proton_login_with_credentials(
+    username: &str,
+    password: &str,
+    totp: Option<&str>,
+) -> Result<()> {
+    login_with_credentials_inner(username.trim(), password, totp.map(str::trim), false).await
+}
+
+async fn login_with_credentials_inner(
+    username: &str,
+    password: &str,
+    totp: Option<&str>,
+    interactive_2fa: bool,
+) -> Result<()> {
     if username.is_empty() || password.is_empty() {
         bail!("username and password cannot be empty");
     }
 
     println!("[PROTON] Requesting SRP parameters (/auth/info) ...");
-    let info_req = JsonValue::Object(vec![("Username".into(), JsonValue::String(username.clone()))])
-        .to_string_compact();
+    let info_req = JsonValue::Object(vec![(
+        "Username".into(),
+        JsonValue::String(username.to_string()),
+    )])
+    .to_string_compact();
     let (st, info) = proton_api_request("POST", "/auth/info", Some(&info_req), None).await?;
     check_proton_code(st, &info, "/auth/info")?;
 
@@ -563,11 +584,11 @@ pub async fn run_proton_login() -> Result<()> {
     let srp_session = info.get_str("SRPSession").context("missing SRPSession")?;
     let version = info.get("Version").and_then(JsonValue::as_i64).unwrap_or(4);
 
-    let proof = super::proton_srp::compute_srp_proof(&password, salt, modulus, server_eph, version)?;
+    let proof = super::proton_srp::compute_srp_proof(password, salt, modulus, server_eph, version)?;
 
     println!("[PROTON] Authenticating (/auth) ...");
     let auth_req = JsonValue::Object(vec![
-        ("Username".into(), JsonValue::String(username)),
+        ("Username".into(), JsonValue::String(username.to_string())),
         ("ClientEphemeral".into(), JsonValue::String(proof.client_ephemeral_b64)),
         ("ClientProof".into(), JsonValue::String(proof.client_proof_b64)),
         ("SRPSession".into(), JsonValue::String(srp_session.to_string())),
@@ -593,7 +614,11 @@ pub async fn run_proton_login() -> Result<()> {
         .and_then(JsonValue::as_i64)
         .unwrap_or(0);
     if tfa_enabled != 0 {
-        let code = prompt_line("[PROTON] 2FA Code (6 digits): ")?;
+        let code = match totp.filter(|c| !c.is_empty()) {
+            Some(c) => c.to_string(),
+            None if interactive_2fa => prompt_line("[PROTON] 2FA Code (6 digits): ")?,
+            None => bail!("Proton 2FA code is required"),
+        };
         let tfa_req = JsonValue::Object(vec![("TwoFactorCode".into(), JsonValue::String(code))])
             .to_string_compact();
         let (st, tfa_resp) = proton_api_request(
