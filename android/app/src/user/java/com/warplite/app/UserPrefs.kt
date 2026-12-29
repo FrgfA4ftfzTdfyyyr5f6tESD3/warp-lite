@@ -130,6 +130,37 @@ class UserPrefs(context: Context) {
         get() = prefs.getString("scan_limit", "40") ?: "40"
         set(v) = prefs.edit().putString("scan_limit", v).apply()
 
+    var themeMode: String
+        get() = prefs.getString("theme_mode", "dark") ?: "dark" // dark | light | system
+        set(v) = prefs.edit().putString("theme_mode", v).apply()
+
+    fun activeFlagsSummary(): String {
+        val tags = mutableListOf<String>()
+        tags.add(
+            when (ipStack) {
+                "-6" -> "IPv6"
+                "-4" -> "IPv4"
+                else -> "Auto"
+            }
+        )
+        if (noPq) tags.add("No-PQ") else tags.add("PQ")
+        mtu.trim().toIntOrNull()?.takeIf { it in 576..9000 }?.let { tags.add("MTU $it") }
+        if (coverFile.trim().isNotEmpty()) tags.add("Cover")
+        if (h2Verify && VpnModes.byId(modeId).baseArgs.contains("--h2")) tags.add("H2-Verify")
+        if (sni.trim().isNotEmpty()) tags.add("SNI")
+        return tags.joinToString(" • ")
+    }
+
+    companion object {
+        fun countryFlag(cc: String?): String {
+            val code = cc?.trim()?.uppercase().orEmpty()
+            if (code.length != 2 || !code[0].isLetter() || !code[1].isLetter()) return "🌍"
+            val first = Character.codePointAt(code, 0) - 'A'.code + 0x1F1E6
+            val second = Character.codePointAt(code, 1) - 'A'.code + 0x1F1E6
+            return String(Character.toChars(first)) + String(Character.toChars(second))
+        }
+    }
+
     fun buildConnectArgs(): String {
         val mode = VpnModes.byId(modeId)
         val parts = mutableListOf<String>()

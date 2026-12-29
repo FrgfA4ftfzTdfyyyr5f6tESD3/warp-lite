@@ -7,6 +7,6 @@
         android:fillColor="@android:color/transparent"
         android:pathData="M4,6 H20 M4,12 H20 M4,18 H20 M9,4 V8 M15,10 V14 M11,16 V20"
         android:strokeWidth="1.9"
-        android:strokeColor="#F0F6FC"
+        android:strokeColor="@color/text_primary"
         android:strokeLineCap="round" />
 </vector>
