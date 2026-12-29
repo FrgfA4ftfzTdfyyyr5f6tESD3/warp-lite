@@ -9,6 +9,8 @@ ws_domains.txt
 *.pem
 *.hex
 *.bin
+*.jks
+*.keystore
 *.exe
 android/app/src/main/jniLibs/
 android/app/build/

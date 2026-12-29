@@ -131,7 +131,7 @@ class UserPrefs(context: Context) {
         set(v) = prefs.edit().putString("scan_limit", v).apply()
 
     var themeMode: String
-        get() = prefs.getString("theme_mode", "dark") ?: "dark" // dark | light | system
+        get() = prefs.getString("theme_mode", "light") ?: "light" // light | dark | system
         set(v) = prefs.edit().putString("theme_mode", v).apply()
 
     fun activeFlagsSummary(): String {

@@ -47,17 +47,33 @@ jobs:
           cp "${NDK_LIB}/arm-linux-androideabi/libc++_shared.so" android/app/src/main/jniLibs/armeabi-v7a/
           rm -f android/app/src/main/jniLibs/*/libquiche.so android/app/src/main/jniLibs/*/libboringtun.so android/app/src/main/jniLibs/*/libtun_rs.so
 
+      - name: Decode release keystore (if configured)
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "${RUNNER_TEMP}/release.jks"
+            echo "ANDROID_KEYSTORE_PATH=${RUNNER_TEMP}/release.jks" >> "$GITHUB_ENV"
+          fi
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
 
-      - name: Build Android APK
+      - name: Build Android APKs (User Release + Dev Debug)
         working-directory: android
-        run: gradle assembleDebug
+        env:
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          gradle assembleUserRelease assembleDevDebug
+          cp app/build/outputs/apk/user/release/*.apk app/build/outputs/apk/warp-lite-android.apk
+          cp app/build/outputs/apk/dev/debug/*.apk app/build/outputs/apk/warp-lite-android-dev-debug.apk
 
-      - name: Upload APK artifact
+      - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: warp-lite-android-debug
-          path: android/app/build/outputs/apk/debug/*.apk
+          name: warp-lite-android-apks
+          path: android/app/build/outputs/apk/*.apk

@@ -2,7 +2,18 @@
 
 A lightweight, userspace Cloudflare WARP & Proton VPN client in Rust supporting **MASQUE (HTTP/3 & HTTP/2)**, **WireGuard (WARP `0xC0` & Standard)**, **WireGuard-over-TURN (`udp`/`tcp`/`tls`)**, **VLESS/Trojan WebSocket split-tunneling (`--ws`, `--ws-country`, `--ws-sync`)**, **clean-room Proton VPN SRP auth + offline server cache**, **Anycast endpoint scanning (`endpoints.json`)**, and **multi-tunnel chaining / migration over HTTP/2**.
 
-![warp-lite Interactive Terminal Menu](assets/tui-menu.png)
+<table>
+  <tr>
+    <td align="center">
+      <b>Desktop Terminal Menu</b><br/>
+      <img src="assets/tui-menu.png" alt="warp-lite Interactive Terminal Menu" width="600"/>
+    </td>
+    <td align="center">
+      <b>Android App (Light & Dark)</b><br/>
+      <img src="assets/screenshots/android-light.png" alt="warp-lite Android UI" width="230"/>
+    </td>
+  </tr>
+</table>
 
 ---
 
