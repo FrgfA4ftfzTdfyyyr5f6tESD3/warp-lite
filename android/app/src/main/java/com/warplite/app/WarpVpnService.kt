@@ -141,7 +141,7 @@ class WarpVpnService : VpnService() {
         val notif = builder
             .setContentTitle("warp-lite")
             .setContentText(statusText)
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setSmallIcon(R.drawable.ic_vpn_notification)
             .setContentIntent(openIntent)
             .addAction(
                 Notification.Action.Builder(

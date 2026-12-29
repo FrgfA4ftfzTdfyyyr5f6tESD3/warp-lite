@@ -19,6 +19,19 @@ android {
         }
     }
 
+    flavorDimensions += "edition"
+    productFlavors {
+        create("dev") {
+            dimension = "edition"
+            applicationIdSuffix = ".dev"
+            resValue("string", "app_name", "warp-lite Dev")
+        }
+        create("user") {
+            dimension = "edition"
+            resValue("string", "app_name", "warp-lite")
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
