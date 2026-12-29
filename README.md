@@ -1,6 +1,6 @@
 # warp-lite
 
-A lightweight, userspace Cloudflare WARP & Proton VPN client in Rust supporting **MASQUE (HTTP/3 & HTTP/2)**, **WireGuard (WARP `0xC0` & Standard)**, **clean-room Proton VPN SRP auth + offline server cache**, **Anycast endpoint scanning (`endpoints.json`)**, and **multi-tunnel chaining / migration over HTTP/2**.
+A lightweight, userspace Cloudflare WARP & Proton VPN client in Rust supporting **MASQUE (HTTP/3 & HTTP/2)**, **WireGuard (WARP `0xC0` & Standard)**, **WireGuard-over-TURN (`udp`/`tcp`/`tls`)**, **VLESS/Trojan WebSocket split-tunneling (`--ws`, `--ws-country`, `--ws-sync`)**, **clean-room Proton VPN SRP auth + offline server cache**, **Anycast endpoint scanning (`endpoints.json`)**, and **multi-tunnel chaining / migration over HTTP/2**.
 
 ---
 
@@ -87,7 +87,7 @@ warp-lite connect <PROTOCOL_FLAG> [OPTIONS]
 - `--roam` — Enable migration/roaming in chained modes (without `--roam`, chains stay permanent)
 - `--sni <HOST>` — Set and persist custom TLS SNI in `config.json`
 - `--h2-verify` — Verify H2 stability across Cloudflare SNIs before chaining/bridging
-- `--ws <URI>` / `--ws-domains <PATH>` — (`--h2` only) Transparent Shecan-style split-tunneling for sanctioned domains via a Cloudflare Worker (`edgetunnel` `vless://` or `trojan://` over WebSocket + TLS inside H2; auto-creates `ws_domains.txt` when `--ws-domains` is omitted)
+- `--ws [URI]` / `--ws-country <CODE|list>` / `--ws-domains <PATH>` / `--ws-sync` — (`--h2` only) Transparent Shecan-style split-tunneling for sanctioned domains via a Cloudflare Worker (`edgetunnel` `vless://` or `trojan://` over RFC 6455 WebSocket + TLS). Saves/loads `ws.json` automatically, normalizes static IPs to dynamic Cloudflare domains, supports 18 ProxyIP country resolvers (`--ws-country`), and auto-syncs `ws_domains.txt` from `doctor-dns` (`--ws-sync`, excluding `cloudflare.com`) with automatic DNS failover on timeout
 - `--cover-file <PATH>` — Replay Protocol 19 `.hex` / `.bin` cover traffic on direct UDP
 - `--mtu <576..=9000>` — Override TUN MTU (default `1280`)
 - `--no-pq` — Disable Post-Quantum TLS key exchange (`X25519MLKEM768`)
@@ -101,7 +101,10 @@ warp-lite connect <PROTOCOL_FLAG> [OPTIONS]
 # 2) Direct WARP modes
 .\warp-lite.exe connect --h3
 .\warp-lite.exe connect --h2
-.\warp-lite.exe connect --h2 --ws "vless://<UUID>@<WORKER_HOST>:443?type=ws&security=tls&sni=<WORKER_HOST>&host=<WORKER_HOST>&path=%2F%3Fed%3D2048" --ws-domains .\domains.txt
+.\warp-lite.exe connect --h2 -6 --ws "trojan://<PASS>@www.cloudflare.com:443?security=tls&type=ws&host=<WORKER_HOST>&sni=<WORKER_HOST>&path=%2F"
+.\warp-lite.exe connect --h2 -6 --ws-country us
+.\warp-lite.exe connect --h2 -6 --ws-sync
+.\warp-lite.exe connect --ws-country list
 .\warp-lite.exe connect --wg
 
 # 3) Proton setup (one-time login & sync, then offline)
