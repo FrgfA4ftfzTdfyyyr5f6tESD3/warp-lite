@@ -3,7 +3,9 @@ use crate::bail;
 #[cfg(unix)]
 use std::os::unix::io::RawFd;
 use std::sync::Mutex;
-use tun_rs::{AsyncDevice, DeviceBuilder};
+use tun_rs::AsyncDevice;
+#[cfg(not(target_os = "android"))]
+use tun_rs::DeviceBuilder;
 
 pub const TUN_MTU: u16 = 1280;
 pub const TUN_NAME: &str = "warp0";
@@ -31,10 +33,12 @@ pub fn create_tun_device_with_mtu(
     }
 
     #[cfg(target_os = "android")]
-    if let Some(fd) = crate::platform::android::take_tun_fd() {
+    {
+        let fd = crate::platform::android::take_tun_fd()
+            .ok_or_else(|| crate::anyhow!("missing Android VpnService tun_fd"))?;
         let dev = unsafe { AsyncDevice::from_fd(fd) }
             .context("failed to attach tun-rs AsyncDevice to Android VpnService tun_fd")?;
-        let actual_name = dev.name().unwrap_or_else(|_| "tun0".to_string());
+        let actual_name = "tun0".to_string();
         if let Ok(mut guard) = ACTIVE_TUN_NAME.lock() {
             *guard = Some(actual_name.clone());
         }
@@ -43,39 +47,42 @@ pub fn create_tun_device_with_mtu(
             ipv4.unwrap_or("none"),
             ipv6.unwrap_or("none"),
         );
-        return Ok(dev);
+        Ok(dev)
     }
 
-    let mut builder = DeviceBuilder::new().mtu(mtu);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_os = "android"))]
     {
-        builder = builder.name(TUN_NAME);
-    }
-    if let Some(v4) = ipv4 {
-        builder = builder.ipv4(v4, 32, None);
-    }
-    if let Some(v6) = ipv6 {
-        builder = builder.ipv6(v6, 128);
-    }
+        let mut builder = DeviceBuilder::new().mtu(mtu);
+        #[cfg(not(target_os = "macos"))]
+        {
+            builder = builder.name(TUN_NAME);
+        }
+        if let Some(v4) = ipv4 {
+            builder = builder.ipv4(v4, 32, None);
+        }
+        if let Some(v6) = ipv6 {
+            builder = builder.ipv6(v6, 128);
+        }
 
-    let dev = builder
-        .build_async()
-        .context("failed to create TUN device (make sure you run with sudo/CAP_NET_ADMIN)")?;
+        let dev = builder
+            .build_async()
+            .context("failed to create TUN device (make sure you run with sudo/CAP_NET_ADMIN)")?;
 
-    let actual_name = dev.name().unwrap_or_else(|_| TUN_NAME.to_string());
-    if let Ok(mut guard) = ACTIVE_TUN_NAME.lock() {
-        *guard = Some(actual_name.clone());
+        let actual_name = dev.name().unwrap_or_else(|_| TUN_NAME.to_string());
+        if let Ok(mut guard) = ACTIVE_TUN_NAME.lock() {
+            *guard = Some(actual_name.clone());
+        }
+
+        println!(
+            "[TUN] Created interface `{}` (IPv4: {}, IPv6: {}, MTU: {})",
+            actual_name,
+            ipv4.unwrap_or("none"),
+            ipv6.unwrap_or("none"),
+            mtu
+        );
+
+        Ok(dev)
     }
-
-    println!(
-        "[TUN] Created interface `{}` (IPv4: {}, IPv6: {}, MTU: {})",
-        actual_name,
-        ipv4.unwrap_or("none"),
-        ipv6.unwrap_or("none"),
-        mtu
-    );
-
-    Ok(dev)
 }
 
 /// Wraps an externally owned Unix/Android `VpnService` file descriptor into an async TUN device.
