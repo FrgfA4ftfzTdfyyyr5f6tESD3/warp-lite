@@ -356,6 +356,7 @@ pub extern "C" fn Java_com_warplite_app_WarpCore_nativeStartTunnel(
     runtime().spawn(async move {
         let res = crate::run_connect(connect_args).await;
         if let Err(err) = res {
+            eprintln!("[ANDROID] Tunnel exited with error: {err:#}");
             set_last_error(Some(format!("{err:#}")));
         }
         set_running(false);

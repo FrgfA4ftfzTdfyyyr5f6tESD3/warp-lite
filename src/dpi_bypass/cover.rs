@@ -145,13 +145,16 @@ pub async fn send_lead_in(udp: &UdpSocket, replay: &CoverReplay, label: &str) ->
             if (round > 0 || idx > 0) && !pkt.delta.is_zero() {
                 tokio::time::sleep(pkt.delta).await;
             }
-            udp.send(&pkt.data).await.map_err(|err| {
-                anyhow!(
+            if let Err(err) = udp.send(&pkt.data).await {
+                if err.kind() == std::io::ErrorKind::ConnectionRefused {
+                    continue;
+                }
+                return Err(anyhow!(
                     "[{label}][COVER-19] pre-warm packet {}/{} failed: {err}",
                     idx + 1,
                     total
-                )
-            })?;
+                ));
+            }
         }
     }
     tokio::time::sleep(Duration::from_millis(HANDSHAKE_RELEASE_GAP_MS)).await;
