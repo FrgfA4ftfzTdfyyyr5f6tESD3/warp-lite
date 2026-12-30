@@ -37,11 +37,8 @@ jobs:
             asset_name: warp-lite-macos-arm64
             archive: tar.gz
             bin: warp-lite
-          - target: x86_64-apple-darwin
-            runs_on: macos-latest
-            asset_name: warp-lite-macos-x86_64
-            archive: tar.gz
-            bin: warp-lite
+            extra_target: x86_64-apple-darwin
+            extra_asset_name: warp-lite-macos-x86_64
           - target: x86_64-pc-windows-gnu
             runs_on: ubuntu-latest
             asset_name: warp-lite-windows-x86_64
@@ -115,6 +112,10 @@ jobs:
               ;;
             *-apple-darwin)
               BORING_BSSL_RUST_CPPLIB=c++ cargo build --release --target ${{ matrix.target }}
+              if [ -n "${{ matrix.extra_target }}" ]; then
+                rustup target add ${{ matrix.extra_target }}
+                BORING_BSSL_RUST_CPPLIB=c++ cargo build --release --target ${{ matrix.extra_target }}
+              fi
               ;;
             *)
               cargo build --release --target ${{ matrix.target }}
@@ -133,6 +134,13 @@ jobs:
           else
             tar -czf "../${{ matrix.asset_name }}.tar.gz" .
           fi
+          cd ..
+          if [ -n "${{ matrix.extra_target }}" ]; then
+            rm -rf dist && mkdir -p dist
+            cp "target/${{ matrix.extra_target }}/release/${{ matrix.bin }}" dist/
+            cp README.md LICENSE NOTICE dist/
+            (cd dist && tar -czf "../${{ matrix.extra_asset_name }}.tar.gz" .)
+          fi
 
       - name: Package artifact (Windows)
         if: runner.os == 'Windows'
@@ -148,8 +156,8 @@ jobs:
         with:
           name: ${{ matrix.asset_name }}
           path: |
-            ${{ matrix.asset_name }}.tar.gz
-            ${{ matrix.asset_name }}.zip
+            *.tar.gz
+            *.zip
           if-no-files-found: ignore
 
   build-android:

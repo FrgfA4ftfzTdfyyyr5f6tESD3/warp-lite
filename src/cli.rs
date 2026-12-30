@@ -29,6 +29,7 @@ Options (connect):
       --wg-conf <PATH>             Use WireGuard with a standard .conf file
       --proton [CC]                Use Proton VPN session (random in [CC] or saved server)
       --turn [HOST:PORT]           Relay non-WARP WireGuard via TURN (omit value to use saved turn.json)
+      --turn-server <HOST:PORT>    Explicit TURN server HOST:PORT (alias for --turn HOST:PORT)
       --turn-proto <PROTO>         TURN transport: udp|udp4|udp6|tcp|tcp4|tcp6|tls|tls4|tls6 (default: udp)
       --turn-port <PORT>           Override TURN server port (e.g. 443, 5349, 3478, 80)
       --turn-user <USER>           TURN username
@@ -58,6 +59,13 @@ Options (scan):
       --wg                         Scan WireGuard 0xC0 endpoints (IPv4+IPv6)
       --all                        Scan H2/TLS, QUIC/H3, and WireGuard 0xC0 endpoints (IPv4+IPv6)
       --limit <N>                  Maximum candidate endpoints per protocol (persisted in endpoints.json)
+
+Options (proton):
+  login [--user <U> --pass <P> [--totp <CODE>]]
+                                   Authenticate Proton VPN account (interactive if omitted)
+  sync                             Fetch and cache Proton WireGuard servers
+  select [CC] [-4|-6]              Select a Proton server/country and IP family preference
+  logout                           Clear saved Proton VPN session and cached servers
 
 Examples:
   warp-lite connect --h3
@@ -937,6 +945,26 @@ mod tests {
                 turn_pass: Some(ref p),
                 ..
             }) if srv == "141.101.90.1:443" && u == "u1" && p == "p1"
+        ));
+        assert!(matches!(
+            parse_cli_args_from(&s(&[
+                "proton",
+                "login",
+                "--user",
+                "alice@proton.me",
+                "--pass",
+                "s3cr3t pass",
+                "--totp",
+                "123456"
+            ]))
+            .unwrap(),
+            ParsedCommand::Proton {
+                ref sub,
+                user: Some(ref u),
+                pass: Some(ref p),
+                totp: Some(ref t),
+                ..
+            } if sub == "login" && u == "alice@proton.me" && p == "s3cr3t pass" && t == "123456"
         ));
     }
 }
