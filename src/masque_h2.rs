@@ -111,7 +111,7 @@ pub(crate) async fn connect_h2_once(
     let mut ssl_cfg = connector.configure().context("configure BoringSSL")?;
     ssl_cfg.set_verify_hostname(false);
 
-    let tcp = TcpStream::connect(endpoint)
+    let tcp = crate::connect_protected_tcp(endpoint)
         .await
         .with_context(|| format!("TCP connect to {}", endpoint))?;
     let _ = tcp.set_nodelay(true);

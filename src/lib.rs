@@ -576,6 +576,19 @@ pub async fn build_connected_udp_socket(
     Ok(udp)
 }
 
+/// Connects a TCP stream after calling `platform::protect_socket` so Android VPN tunnels do not loop.
+pub(crate) async fn connect_protected_tcp(
+    remote_addr: SocketAddr,
+) -> std::io::Result<tokio::net::TcpStream> {
+    let sock = if remote_addr.is_ipv6() {
+        tokio::net::TcpSocket::new_v6()?
+    } else {
+        tokio::net::TcpSocket::new_v4()?
+    };
+    crate::platform::protect_socket(&sock);
+    sock.connect(remote_addr).await
+}
+
 /// Parses an endpoint string supporting IPv4, IPv6, IPv4:port, and [IPv6]:port.
 pub fn parse_endpoint(raw: &str, default_port: u16) -> Result<SocketAddr> {
     let s = raw.trim();

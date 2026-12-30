@@ -851,7 +851,7 @@ async fn connect_worker_tls(
     connector: &SslConnector,
     worker_addr: SocketAddr,
 ) -> Result<tokio_boring::SslStream<TcpStream>> {
-    let tcp = tokio::time::timeout(WS_TCP_CONNECT_TIMEOUT, TcpStream::connect(worker_addr))
+    let tcp = tokio::time::timeout(WS_TCP_CONNECT_TIMEOUT, crate::connect_protected_tcp(worker_addr))
         .await
         .map_err(|_| anyhow!("Worker TCP connect to {worker_addr} timed out"))?
         .with_context(|| format!("Worker TCP connect to {worker_addr} failed"))?;

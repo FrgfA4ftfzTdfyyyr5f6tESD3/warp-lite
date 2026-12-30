@@ -734,7 +734,7 @@ impl TurnTransport {
             return Ok(Self::Udp(udp, vec![0u8; 65535]));
         }
 
-        let tcp = TcpStream::connect(server_addr)
+        let tcp = crate::connect_protected_tcp(server_addr)
             .await
             .with_context(|| format!("TURN TCP connect to {server_addr} failed"))?;
         let _ = tcp.set_nodelay(true);

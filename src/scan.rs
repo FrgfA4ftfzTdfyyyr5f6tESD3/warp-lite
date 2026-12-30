@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::sync::Semaphore;
 
 const WARP_WG_PEER_PUB: &str = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=";
@@ -919,7 +919,7 @@ async fn probe_h2_tls(
     timeout: Duration,
 ) -> Result<(Duration, String)> {
     let start = Instant::now();
-    let tcp = tokio::time::timeout(timeout, TcpStream::connect(addr))
+    let tcp = tokio::time::timeout(timeout, crate::connect_protected_tcp(addr))
         .await
         .map_err(|_| anyhow!("TCP timeout"))?
         .map_err(|e| anyhow!("TCP error: {e}"))?;
@@ -952,6 +952,7 @@ async fn probe_wg_0xc0(
 ) -> Result<Duration> {
     let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
     let sock = UdpSocket::bind(bind_addr).await?;
+    crate::platform::protect_socket(&sock);
     sock.connect(addr).await?;
 
     let (priv_key, peer_pub) = if let Some((priv_arr, pub_arr)) = wg_creds {
