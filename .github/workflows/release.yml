@@ -80,12 +80,9 @@ jobs:
             sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
           elif [ "${{ matrix.target }}" = "armv7-unknown-linux-gnueabihf" ]; then
             sudo apt-get install -y gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
-          elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
-            curl -fsSL https://musl.cc/aarch64-linux-musl-cross.tgz | sudo tar -xz -C /opt
-          elif [ "${{ matrix.target }}" = "armv7-unknown-linux-musleabihf" ]; then
-            curl -fsSL https://musl.cc/armv7l-linux-musleabihf-cross.tgz | sudo tar -xz -C /opt
-          elif [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
-            curl -fsSL https://musl.cc/x86_64-linux-musl-cross.tgz | sudo tar -xz -C /opt
+          elif [[ "${{ matrix.target }}" == *-unknown-linux-musl* ]]; then
+            sudo apt-get install -y python3-pip
+            pip3 install --break-system-packages cargo-zigbuild ziglang
           fi
 
       - name: Install build dependencies (macOS)
@@ -128,32 +125,9 @@ jobs:
               LIBSTDCXX_DIR="$(dirname "$(arm-linux-gnueabihf-g++ -print-file-name=libstdc++.a)")"
               BORING_BSSL_RUST_CPPLIB="static=stdc++" RUSTFLAGS="-L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
               ;;
-            aarch64-unknown-linux-musl)
-              export PATH="/opt/aarch64-linux-musl-cross/bin:$PATH"
-              export CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc
-              export CXX_aarch64_unknown_linux_musl=aarch64-linux-musl-g++
-              export AR_aarch64_unknown_linux_musl=aarch64-linux-musl-ar
-              export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-gcc
-              LIBSTDCXX_DIR="$(dirname "$(aarch64-linux-musl-g++ -print-file-name=libstdc++.a)")"
-              BORING_BSSL_RUST_CPPLIB="static=stdc++" RUSTFLAGS="-C target-feature=+crt-static -L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
-              ;;
-            armv7-unknown-linux-musleabihf)
-              export PATH="/opt/armv7l-linux-musleabihf-cross/bin:$PATH"
-              export CC_armv7_unknown_linux_musleabihf=armv7l-linux-musleabihf-gcc
-              export CXX_armv7_unknown_linux_musleabihf=armv7l-linux-musleabihf-g++
-              export AR_armv7_unknown_linux_musleabihf=armv7l-linux-musleabihf-ar
-              export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER=armv7l-linux-musleabihf-gcc
-              LIBSTDCXX_DIR="$(dirname "$(armv7l-linux-musleabihf-g++ -print-file-name=libstdc++.a)")"
-              BORING_BSSL_RUST_CPPLIB="static=stdc++" RUSTFLAGS="-C target-feature=+crt-static -L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
-              ;;
-            x86_64-unknown-linux-musl)
-              export PATH="/opt/x86_64-linux-musl-cross/bin:$PATH"
-              export CC_x86_64_unknown_linux_musl=x86_64-linux-musl-gcc
-              export CXX_x86_64_unknown_linux_musl=x86_64-linux-musl-g++
-              export AR_x86_64_unknown_linux_musl=x86_64-linux-musl-ar
-              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc
-              LIBSTDCXX_DIR="$(dirname "$(x86_64-linux-musl-g++ -print-file-name=libstdc++.a)")"
-              BORING_BSSL_RUST_CPPLIB="static=stdc++" RUSTFLAGS="-C target-feature=+crt-static -L native=${LIBSTDCXX_DIR}" cargo build --release --target ${{ matrix.target }}
+            *-unknown-linux-musl*)
+              export PATH="$HOME/.local/bin:$PATH"
+              cargo zigbuild --release --target ${{ matrix.target }}
               ;;
             x86_64-pc-windows-gnu)
               BORING_BSSL_RUST_CPPLIB="static=stdc++" cargo build --release --target ${{ matrix.target }}
