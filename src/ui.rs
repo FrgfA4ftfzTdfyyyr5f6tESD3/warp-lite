@@ -314,10 +314,11 @@ pub async fn run_interactive_menu(config_path: &str) -> Result<()> {
         println!("  {C_BOLD}{C_BLUE}[Tools & Management]{C_RESET}");
         println!("   {C_BOLD}14){C_RESET} Scan Endpoints          {C_DIM}(scan)            Scan Cloudflare Anycast endpoints (--all/--h2/--h3/--wg){C_RESET}");
         println!("   {C_BOLD}15){C_RESET} Accounts & Setup        {C_DIM}(setup)           WARP, Proton, TURN, WS & Connection Settings{C_RESET}");
+        println!("   {C_BOLD}16){C_RESET} Check Exit IP & Trace   {C_DIM}(trace)           Inspect exit IP, country & Cloudflare colo{C_RESET}");
         println!("   {C_BOLD} 0){C_RESET} Exit");
         println!();
 
-        let choice = prompt("Select an option [0-15]: ")?;
+        let choice = prompt("Select an option [0-16]: ")?;
         match choice.as_str() {
             "0" | "q" | "exit" => return Ok(()),
             "1" => {
@@ -404,9 +405,73 @@ pub async fn run_interactive_menu(config_path: &str) -> Result<()> {
             "13" => handle_turn_connect_wizard(&settings, true).await?,
             "14" => handle_scan_menu(config_path, &mut settings).await?,
             "15" => handle_accounts_and_setup_menu(config_path, &mut settings).await?,
+            "16" => handle_trace_check().await,
             _ => {}
         }
     }
+}
+
+async fn handle_trace_check() {
+    use boring::ssl::{SslConnector, SslMethod};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    println!();
+    println!("  Checking Cloudflare Trace (https://cloudflare.com/cdn-cgi/trace) ...");
+    let res: Result<String> = async {
+        let addr = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::lookup_host(("cloudflare.com", 443u16)),
+        )
+        .await
+        .map_err(|_| crate::anyhow!("DNS lookup timed out"))??
+        .next()
+        .ok_or_else(|| crate::anyhow!("no addresses resolved"))?;
+
+        let tcp = tokio::time::timeout(std::time::Duration::from_secs(5), TcpStream::connect(addr))
+            .await
+            .map_err(|_| crate::anyhow!("TCP connect timed out"))??;
+
+        let mut builder = SslConnector::builder(SslMethod::tls())?;
+        crate::register::load_system_root_certs(&mut builder);
+        #[cfg(not(windows))]
+        let _ = builder.set_default_verify_paths();
+        let ssl_cfg = builder.build().configure()?;
+        let mut tls = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            tokio_boring::connect(ssl_cfg, "cloudflare.com", tcp),
+        )
+        .await
+        .map_err(|_| crate::anyhow!("TLS handshake timed out"))??;
+
+        tls.write_all(
+            b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: cloudflare.com\r\nUser-Agent: warp-lite\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tls.read_to_end(&mut buf)).await;
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+    .await;
+
+    match res {
+        Ok(raw) => {
+            let body = raw.split("\r\n\r\n").nth(1).unwrap_or(&raw);
+            let mut ip = "-";
+            let mut loc = "-";
+            let mut colo = "-";
+            let mut warp = "-";
+            for line in body.lines() {
+                if let Some(v) = line.strip_prefix("ip=") { ip = v.trim(); }
+                else if let Some(v) = line.strip_prefix("loc=") { loc = v.trim(); }
+                else if let Some(v) = line.strip_prefix("colo=") { colo = v.trim(); }
+                else if let Some(v) = line.strip_prefix("warp=") { warp = v.trim(); }
+            }
+            println!("  {C_GREEN}IP:{C_RESET} {ip}  |  {C_CYAN}Country:{C_RESET} {loc}  |  {C_CYAN}Colo:{C_RESET} {colo}  |  {C_CYAN}WARP:{C_RESET} {warp}");
+        }
+        Err(err) => println!("  {C_RED}Trace failed:{C_RESET} {err:#}"),
+    }
+    let _ = prompt("  Press Enter to continue ...");
 }
 
 async fn handle_ws_connect_wizard(settings: &UiSettings) -> Result<()> {
