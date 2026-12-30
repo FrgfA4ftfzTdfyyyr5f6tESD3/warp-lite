@@ -50,7 +50,7 @@ Because the outer `DCID` header in a QUIC `Initial` packet is unencrypted, Cloud
 > **Purpose:** `CfConnectionId` does **not** skip the handshake. It acts as reconnect/migration affinity so subsequent `H3` connections or live migrations hit the same `(colo_id, metal_number)` rather than landing on a random server behind Anycast.
 
 ---
-
+---
 ## 4. Reference Rust Implementation
 
 ```rust
