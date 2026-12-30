@@ -1,0 +1,39 @@
+name: Bug Report
+description: Report a bug or connection issue in warp-lite
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Android (user APK)
+        - Android (dev APK)
+        - OpenWrt / Router (static musl)
+        - Windows
+        - Linux
+        - macOS
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      placeholder: e.g. v0.5.6
+    validations:
+      required: true
+  - type: input
+    id: mode
+    attributes:
+      label: Transport Mode / Command
+      placeholder: e.g. connect --h2 --roam --proton NL --h3
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly and include relevant log lines (redact any keys/passwords).
+    validations:
+      required: true
