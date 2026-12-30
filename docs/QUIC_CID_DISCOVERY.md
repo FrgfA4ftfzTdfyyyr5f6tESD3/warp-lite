@@ -50,7 +50,7 @@ Because the outer `DCID` header in a QUIC `Initial` packet is unencrypted, Cloud
 > **Purpose:** `CfConnectionId` does **not** skip the handshake. It acts as reconnect/migration affinity so subsequent `H3` connections or live migrations hit the same `(colo_id, metal_number)` rather than landing on a random server behind Anycast.
 
 ---
----
+
 ## 4. Reference Rust Implementation
 
 ```rust
@@ -88,6 +88,8 @@ pub fn encode_cf_dcid(colo_id: u16, metal_number: u16) -> [u8; 20] {
 
     dcid
 }
+```
+
 ### Critical `quiche` Integration Note (RFC 9001)
 Under **RFC 9001**, QUIC `Initial` packet protection keys are derived directly from the client-sent `Initial` **Destination Connection ID (`DCID`)**. Do **not** overwrite `DCID` bytes after `quiche::connect` generates the `Initial` packet. The encoded 20-byte `DCID` must be supplied *before* `Initial` secret derivation (e.g., via `connect_with_dcid` / setting `odcid`).
 
