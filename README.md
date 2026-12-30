@@ -4,7 +4,7 @@
 
 # warp-lite
 
-**Zero-bloat Rust Cloudflare WARP & Proton VPN client** built around in-memory multi-tunnel chaining, QUIC/WireGuard handshake shielding & roaming, WireGuard-over-TURN, and driverless DPI bypass.
+**Zero-bloat Rust Cloudflare WARP & Proton VPN client** featuring **UDP Handshake Migration (`--roam`)** for both **QUIC (`H3`)** and **WireGuard**, in-memory multi-tunnel chaining, WireGuard-over-TURN, and driverless DPI bypass.
 
 [![Release](https://img.shields.io/github/v/release/FrgfA4ftfzTdfyyyr5f6tESD3/warp-lite?style=flat-square)](https://github.com/FrgfA4ftfzTdfyyyr5f6tESD3/warp-lite/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
@@ -21,7 +21,8 @@
 
 ## What Makes `warp-lite` Different
 
-- **In-Memory 2 & 3-Tunnel Chaining + Roaming (`--roam`)**: Shields sensitive WireGuard (`0xC0` / Proton) and QUIC (`H3`) handshakes inside an encrypted `H2` tunnel, verifies real direct RX, and migrates to direct OS UDP (`H2 & WG2` stay on standby until verified) — all in RAM via a hand-written `net_raw` stack with **zero extra OS TUN adapters**.
+- **UDP Handshake Migration for Both WireGuard & QUIC (`--roam`)**: Bypasses UDP handshake blocking by running the sensitive initial **WireGuard** (`0xC0` / Proton / `.conf`) or **QUIC (`H3`)** handshake inside an encrypted `H2` tunnel, verifying real direct RX, and migrating the live session seamlessly to direct OS UDP (`H2 & WG2` remain on standby until direct RX is confirmed).
+- **In-Memory 2 & 3-Tunnel Chaining (`net_raw`)**: Chains `H2 -> WG2 -> WARP H3/0xC0` entirely in RAM via a hand-written IPv4/IPv6/UDP/ICMP stack with **zero extra OS TUN adapters**.
 - **Driverless TLS/DPI Bypass (`H2` + `BoringSSL` PQ)**: Hand-written RFC 9113/9297 HTTP/2 `CONNECT-IP` over `boring` (`X25519MLKEM768`) with **Conditional ALPN** (`[]` for official WARP SNIs, `h2` for custom SNIs) and `--h2-verify` — no WinDivert or kernel drivers required.
 - **WARP Modern `0xC0` + Protocol 19 UDP Cover (`--cover-file`)**: Full `0xc1`/`0xc2`/`0xc4` framing (`session_affinity_tag`, random `mac2`, adaptive handshake padding) plus timed `.hex`/`.bin` cover-packet pre-warming on direct UDP before WireGuard/QUIC handshakes.
 - **WireGuard-over-TURN (`--turn`)**: Relays `--proton` and `--wg-conf` WireGuard traffic over TURN (`UDP`/`TCP`/`TLS`, IPv4/IPv6) with one-time credential persistence (`turn.json`).
