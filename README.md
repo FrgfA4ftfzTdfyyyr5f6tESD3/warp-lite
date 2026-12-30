@@ -4,7 +4,7 @@
 
 # warp-lite
 
-**Cross-platform Rust Cloudflare WARP & Proton VPN client** — MASQUE (`H3`/`H2` BoringSSL PQ), WireGuard (`0xC0` & over TURN), multi-tunnel `H2` chaining/roaming, Worker WS split-tunneling, and DPI bypass.
+**Zero-bloat Rust Cloudflare WARP & Proton VPN client** built around in-memory multi-tunnel chaining, QUIC/WireGuard handshake shielding & roaming, WireGuard-over-TURN, and driverless DPI bypass.
 
 [![Release](https://img.shields.io/github/v/release/FrgfA4ftfzTdfyyyr5f6tESD3/warp-lite?style=flat-square)](https://github.com/FrgfA4ftfzTdfyyyr5f6tESD3/warp-lite/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](LICENSE)
@@ -19,13 +19,15 @@
 
 ---
 
-## Key Capabilities
+## What Makes `warp-lite` Different
 
-- **MASQUE & WireGuard (`0xC0`)**: HTTP/3 (`quiche` sans-io) and HTTP/2 (`CONNECT-IP` over `boring` PQ `X25519MLKEM768`) + `boringtun` modern `0xC0` & legacy WireGuard.
-- **In-Memory Chaining & Roaming (`--roam`)**: 2-tunnel & 3-tunnel (`H2 -> WG2 -> WARP H3/0xC0`) handshake shielding and QUIC/WG migration via a custom `net_raw` stack with zero extra OS TUN adapters.
-- **Proton VPN & WireGuard-over-TURN**: Clean-room Apache-2.0 SRP-6a auth + offline `proton.json` server cache, plus TURN relay (`UDP`/`TCP`/`TLS`) for `--proton` and `--wg-conf`.
-- **Worker WS Split-Tunneling & DPI Bypass**: Transparent `H2` split-tunneling via Cloudflare Workers (`edgetunnel` `vless://`/`trojan://`, 18 ProxyIP countries, `--ws-sync`), Conditional ALPN, `--h2-verify`, and Protocol 19 UDP cover replay (`--cover-file`).
-- **Android & Router Ready**: Native Android app (`VpnService`, Light/Dark theme, 4-tab settings, live Cloudflare Trace flag/colo, `tun0` self-routing) and static `musl` binaries for OpenWrt/Linux routers.
+- **In-Memory 2 & 3-Tunnel Chaining + Roaming (`--roam`)**: Shields sensitive WireGuard (`0xC0` / Proton) and QUIC (`H3`) handshakes inside an encrypted `H2` tunnel, verifies real direct RX, and migrates to direct OS UDP (`H2 & WG2` stay on standby until verified) — all in RAM via a hand-written `net_raw` stack with **zero extra OS TUN adapters**.
+- **Driverless TLS/DPI Bypass (`H2` + `BoringSSL` PQ)**: Hand-written RFC 9113/9297 HTTP/2 `CONNECT-IP` over `boring` (`X25519MLKEM768`) with **Conditional ALPN** (`[]` for official WARP SNIs, `h2` for custom SNIs) and `--h2-verify` — no WinDivert or kernel drivers required.
+- **WARP Modern `0xC0` + Protocol 19 UDP Cover (`--cover-file`)**: Full `0xc1`/`0xc2`/`0xc4` framing (`session_affinity_tag`, random `mac2`, adaptive handshake padding) plus timed `.hex`/`.bin` cover-packet pre-warming on direct UDP before WireGuard/QUIC handshakes.
+- **WireGuard-over-TURN (`--turn`)**: Relays `--proton` and `--wg-conf` WireGuard traffic over TURN (`UDP`/`TCP`/`TLS`, IPv4/IPv6) with one-time credential persistence (`turn.json`).
+- **Clean-Room Apache-2.0 Proton VPN (`proton.json`)**: Pure-Rust 2048-bit SRP-6a + `$2y$10$` bcrypt auth, persistent 365-day keys, DoH (`A`+`AAAA`) resolution, and 100% offline server/country rotation (`proton select`).
+- **Transparent Worker WS Split-Tunneling (`--ws`)**: Routes sanctioned domains inside standalone `--h2` through Cloudflare Workers (`edgetunnel` `vless://`/`trojan://` over RFC 6455 WebSocket + TLS) with 18 ProxyIP country resolvers and `doctor-dns` auto-sync.
+- **Pure-`std` Core, One Codebase**: Custom JSON DOM, Base64, HTTP/1.1, and `net_raw` powering Android (`VpnService` + `protect(fd)`), static `musl` OpenWrt routers, and Windows/Linux/macOS.
 
 ---
 
@@ -49,17 +51,18 @@ Prebuilt binaries and APKs are published on [**GitHub Releases**](https://github
 warp-lite register --force
 warp-lite scan --all --limit 60
 
-# 2) Direct WARP (HTTP/3, HTTP/2, or WireGuard 0xC0)
+# 2) Direct WARP (HTTP/3, HTTP/2 + Worker WS, or WireGuard 0xC0 + UDP cover)
 warp-lite connect --h3
 warp-lite connect --h2 -6 --ws-country us
-warp-lite connect --wg
+warp-lite connect --wg --cover-file meet_new.hex
 
-# 3) Multi-tunnel H2 -> Proton -> Direct UDP/QUIC roaming
+# 3) Multi-tunnel H2 -> Proton -> Direct UDP/QUIC roaming (or WireGuard over TURN)
 warp-lite proton login && warp-lite proton sync
 warp-lite connect --h2 --roam --proton NL --h3
+warp-lite connect --proton NL --turn
 ```
 
-> Full flag reference (`--turn`, `--ws*`, `--cover-file`, `--h2-verify`, `--sni`, `--wg-conf`, `proton select`, etc.) and detailed protocol tables are in [**`docs/CLI.md`**](docs/CLI.md).
+> Full flag reference (`--turn*`, `--ws*`, `--cover-file`, `--h2-verify`, `--sni`, `--wg-conf`, `proton login --totp`, etc.) and protocol tables: [**`docs/CLI.md`**](docs/CLI.md).
 
 ---
 
