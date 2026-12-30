@@ -2,6 +2,9 @@
 name = "warp-lite"
 version = "0.5.6"
 edition = "2024"
+description = "Cross-platform Rust Cloudflare WARP & Proton VPN client with MASQUE (H3/H2 BoringSSL PQ), WireGuard (0xC0 & over TURN), multi-tunnel roaming, and Worker WS split-tunneling"
+license = "Apache-2.0"
+repository = "https://github.com/FrgfA4ftfzTdfyyyr5f6tESD3/warp-lite"
 
 [lib]
 name = "warp_lite"
