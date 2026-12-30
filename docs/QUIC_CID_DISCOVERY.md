@@ -88,3 +88,34 @@ pub fn encode_cf_dcid(colo_id: u16, metal_number: u16) -> [u8; 20] {
 
     dcid
 }
+### Critical `quiche` Integration Note (RFC 9001)
+Under **RFC 9001**, QUIC `Initial` packet protection keys are derived directly from the client-sent `Initial` **Destination Connection ID (`DCID`)**. Do **not** overwrite `DCID` bytes after `quiche::connect` generates the `Initial` packet. The encoded 20-byte `DCID` must be supplied *before* `Initial` secret derivation (e.g., via `connect_with_dcid` / setting `odcid`).
+
+---
+
+## 5. Chaining Two WARP Tunnels (`H2 -> H3`) & Preserving Foreign `exit_ip` on the Same Colo
+
+### A. Why Origin Matters (`Unimog` Two-Hop Constraint)
+Cloudflare's XDP L4 load balancer (**Unimog**) maintains established connections across forwarding-table updates with a **two-hop forwarding limit** inside a single datacenter.
+
+* **External origin (e.g., `H2 -> WG2 -> H3` migrating to direct OS UDP):**
+  Traffic re-enters Cloudflare's edge from outside Cloudflare's network and can be forwarded to the owning colo without requiring a pinned `DCID`.
+* **Cloudflare-internal origin (`H2 -> H3` permanent chain, or `H2 -> WG2 -> H3` migrating back onto `H2`):**
+  Both the inner and outer paths terminate inside Cloudflare's edge network. Cross-colo migration fails (`rx_pkts=0`) due to Unimog's local two-hop boundary.
+
+### B. Keeping a Foreign `exit_ip` Without Cross-Colo Migration
+To keep the `exit_ip` assigned during the `WG2` leg while migrating the live `1-RTT` `H3` session back onto `H2`:
+1. Anchor `H3` to a compatible `(colo_id, metal_number)` from the **same entry colo as `H2`** (cached via `--pin-cid` / `cf_cid.json` from a prior `H2 -> H3` `SCID`).
+2. Establish the `1-RTT` `H3` session through `WG2` so it acquires the target country's `exit_ip` while remaining bound to `H2`'s entry colo.
+3. Drop the middle `WG2` layer and shift the live `1-RTT` session back onto `H2` via **NAT rebinding** (`--keep-h2`). Because `H3` is already anchored to `H2`'s colo, Unimog keeps forwarding packets to the owning server and the `exit_ip` stays intact.
+
+### C. Additional Client Mechanisms Observed in `warp-svc`
+* **`UpdateSourceAddress`:** Supports updating the source address on an active session (client-initiated active migration is skipped if the server sets `disable_active_migration = true`).
+* **`RejectLowIpv6PathMtuPreferIpv4`:** Automatically falls back from IPv6 to IPv4 if IPv6 path MTU drops below `1280` bytes.
+
+---
+
+## References
+* [RFC 9001: Using TLS to Secure QUIC](https://www.rfc-editor.org/info/rfc9001/)
+* [QUIC-LB: Generating Routable QUIC Connection IDs](https://quicwg.org/load-balancers/draft-ietf-quic-load-balancers.html)
+* [Unimog - Cloudflare's Edge Load Balancer](https://blog.cloudflare.com/unimog-cloudflares-edge-load-balancer/)
