@@ -398,7 +398,12 @@ class SettingsActivity : AppCompatActivity() {
             val res = WarpCore.nativeRunCommand(cmd)
             uiHandler.post {
                 if (res.startsWith("ERROR")) {
-                    val err = res.removePrefix("ERROR:").trim().lines().firstOrNull()?.take(140) ?: "Action failed."
+                    val rawErr = res.removePrefix("ERROR:").trim()
+                    val err = if (rawErr.contains("timed out", ignoreCase = true) && cmd.startsWith("proton")) {
+                        "Proton API timed out. Connect WARP (H2) on Home first, then try again."
+                    } else {
+                        rawErr.lines().firstOrNull()?.take(160) ?: "Action failed."
+                    }
                     Snackbar.make(rootView, err, Snackbar.LENGTH_LONG).show()
                 } else {
                     Snackbar.make(rootView, okMsg, Snackbar.LENGTH_LONG).show()
