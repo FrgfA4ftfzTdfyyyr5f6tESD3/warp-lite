@@ -84,9 +84,9 @@ cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release
 ```
 
 ---
-
 ## Empirical Protocol Notes & References
 
+- MASQUE H3/H2 routing, `CfConnectionId` wire format, `Unimog` two-hop limits & single-colo multi-country egress: [**`docs/QUIC_CID_DISCOVERY.md`**](docs/QUIC_CID_DISCOVERY.md)
 - Empirical Cloudflare WARP protocol research: **[warp-ram-router](https://github.com/FrgfA4ftfzTdfyyyr5f6tESD3/warp-ram-router)** (MIT License)
 - Inspired by MASQUE / WARP client concepts from **usque** / **[usque-rs](https://github.com/Diniboy1123)** (MIT License)
 
